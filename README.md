@@ -57,9 +57,35 @@ dotnet run --project examples/EchoClient -- <ticket>
 | This repo | Upstream crate | What it does |
 | --- | --- | --- |
 | `src/Iroh.Base` | `iroh-base` | Endpoint identities, addresses, tickets, wire coding |
-| `src/Iroh.Net` | `iroh` | Endpoints, connections, protocol routing, discovery |
+| `src/Iroh.Net` | `iroh` | Endpoints, connections, protocol routing, discovery, the relay shim |
+| `src/Iroh.Relay` | `iroh-relay` | Relay client and server |
+| `tools/Iroh.RelayServer` | `iroh-relay` binary | A runnable relay |
 
-More projects land as the later phases do: relay client and server, hole-punching, blobs and gossip.
+More projects land as the later phases do: hole-punching, blobs and gossip.
+
+## Relays
+
+When two endpoints cannot reach each other directly, they fall back to a relay. Point an endpoint
+at one and it connects in the background:
+
+```csharp
+var options = new EndpointOptions { RelayUrl = new RelayUrl("https://relay.example.com") };
+```
+
+`endpoint.IsOnline` is then true once the relay connection is up, meaning peers can reach this
+endpoint even from behind a NAT. The relay only ever sees ciphertext — the QUIC connection it
+carries is end-to-end encrypted between the endpoints.
+
+Run your own:
+
+```
+dotnet run --project tools/Iroh.RelayServer -- --urls http://0.0.0.0:8080
+```
+
+MsQuic owns its UDP socket and .NET offers no way to substitute a transport, so relayed traffic
+goes through a per-peer loopback shim (`MagicSocket`): QUIC dials a loopback address, and the shim
+forwards those datagrams over the relay. QUIC never sees the path change, which is what will let a
+later phase upgrade a live connection from relay to direct without a migration.
 
 ## Requirements
 

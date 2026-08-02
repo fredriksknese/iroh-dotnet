@@ -8,6 +8,7 @@ using System.Threading.Channels;
 using Iroh.Base;
 using Iroh.Net.Discovery;
 using Iroh.Net.Tls;
+using Iroh.Relay;
 using Microsoft.Extensions.Logging;
 
 namespace Iroh.Net;
@@ -31,6 +32,9 @@ public sealed class Endpoint : IAsyncDisposable
     private readonly Task? _acceptLoop;
     private int _disposed;
 
+    private readonly RelayClient? _relayClient;
+    private readonly MagicSocket? _magicSocket;
+
     private Endpoint(
         EndpointOptions options,
         SecretKey secretKey,
@@ -42,6 +46,18 @@ public sealed class Endpoint : IAsyncDisposable
         _listener = listener;
         _logger = options.LoggerFactory.CreateLogger<Endpoint>();
         SecretKey = secretKey;
+
+        if (options.RelayUrl is { } relayUrl)
+        {
+            var relayOptions = options.RelayClientOptions ?? new RelayClientOptions
+            {
+                TimeProvider = options.TimeProvider,
+                LoggerFactory = options.LoggerFactory,
+            };
+
+            _relayClient = RelayClient.Start(relayUrl, secretKey, relayOptions);
+            _magicSocket = new MagicSocket(_relayClient, GetInjectTarget(listener), _logger);
+        }
 
         if (listener is not null)
         {
@@ -81,7 +97,23 @@ public sealed class Endpoint : IAsyncDisposable
     /// makes a LAN or same-host connection work, and discarding them is upstream's
     /// n0-computer/iroh#3457 and #3541.
     /// </remarks>
-    public EndpointAddr Address => new(EndpointId, GetLocalAddresses());
+    public EndpointAddr Address => new(EndpointId, GetLocalAddresses(), _options.RelayUrl);
+
+    /// <summary>
+    /// Whether this endpoint is reachable by peers that cannot see it directly.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately precise, because upstream's equivalent is not
+    /// (n0-computer/iroh#3713): this is true when the endpoint holds a live relay connection, so a
+    /// peer holding its address can reach it even through a NAT. It says nothing about direct
+    /// paths, which may work perfectly well while this is false.
+    /// </remarks>
+    public bool IsOnline => _relayClient?.IsConnected ?? false;
+
+    /// <summary>
+    /// How this endpoint's relay sees its public address, once the relay connection is up.
+    /// </summary>
+    public IPEndPoint? ObservedAddress => _relayClient?.ObservedAddress;
 
     /// <summary>A ticket carrying <see cref="Address"/>.</summary>
     public EndpointTicket Ticket => new(Address);
@@ -143,14 +175,15 @@ public sealed class Endpoint : IAsyncDisposable
             cancellationToken,
             _shutdown.Token);
 
-        var candidates = address.DirectAddresses.ToList();
-        if (candidates.Count == 0)
+        var candidates = _options.ForceRelay ? [] : address.DirectAddresses.ToList();
+        if (candidates.Count == 0 && !_options.ForceRelay)
         {
             var resolved = await ResolveAsync(address.EndpointId, linked.Token).ConfigureAwait(false);
             candidates.AddRange(resolved.SelectMany(r => r.DirectAddresses).Distinct());
         }
 
-        if (candidates.Count == 0)
+        var canRelay = _magicSocket is not null;
+        if (candidates.Count == 0 && !canRelay)
         {
             throw new NoAddressesException(address.EndpointId);
         }
@@ -178,8 +211,28 @@ public sealed class Endpoint : IAsyncDisposable
             }
         }
 
+        // No direct path worked. Fall back to the relay, which is the whole point of having one.
+        if (canRelay && !cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                return await ConnectViaRelayAsync(address.EndpointId, alpn, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                failures.Add(new IrohConnectException(
+                    $"Reaching {address.EndpointId.ToShortString()} through relay {_options.RelayUrl} timed out. " +
+                    "The peer may not be connected to the same relay."));
+            }
+            catch (Exception ex) when (ex is QuicException or IrohException or System.Net.Sockets.SocketException)
+            {
+                failures.Add(ex);
+            }
+        }
+
+        var attempted = candidates.Count + (canRelay ? 1 : 0);
         throw new IrohConnectException(
-            $"Could not connect to {address.EndpointId} over any of {candidates.Count} address(es).",
+            $"Could not connect to {address.EndpointId} over any of {attempted} path(s).",
             failures.Count == 1 ? failures[0] : new AggregateException(failures));
     }
 
@@ -221,6 +274,16 @@ public sealed class Endpoint : IAsyncDisposable
         }
 
         await _shutdown.CancelAsync().ConfigureAwait(false);
+
+        if (_magicSocket is not null)
+        {
+            await _magicSocket.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_relayClient is not null)
+        {
+            await _relayClient.DisposeAsync().ConfigureAwait(false);
+        }
 
         if (_listener is not null)
         {
@@ -314,6 +377,49 @@ public sealed class Endpoint : IAsyncDisposable
                         }),
                 },
                 cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<Connection> ConnectViaRelayAsync(
+        EndpointId peer,
+        string alpn,
+        CancellationToken cancellationToken)
+    {
+        var relay = _relayClient!;
+        var magic = _magicSocket!;
+
+        if (!relay.IsConnected)
+        {
+            using var waiting = new TimeoutScope(_options.RelayConnectTimeout, _options.TimeProvider, cancellationToken);
+            await relay.WaitUntilConnectedAsync(waiting.Token).ConfigureAwait(false);
+        }
+
+        // QUIC dials a loopback address; the shim behind it is what actually reaches the peer.
+        var dialAddress = magic.GetDialAddress(peer);
+        _logger.LogDebug("Dialling {Peer} through relay {Relay}.", peer, relay.Url);
+
+        return await ConnectToAsync(dialAddress, peer, alpn, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static IPEndPoint? GetInjectTarget(QuicListener? listener)
+    {
+        // Where relayed packets are handed to the local QUIC listener. It has to be an address the
+        // listener actually accepts on, in the same family as the shim socket.
+        if (listener?.LocalEndPoint is not { } bound)
+        {
+            return null;
+        }
+
+        if (bound.Address.Equals(IPAddress.IPv6Any))
+        {
+            return new IPEndPoint(IPAddress.IPv6Loopback, bound.Port);
+        }
+
+        if (bound.Address.Equals(IPAddress.Any))
+        {
+            return new IPEndPoint(IPAddress.Loopback, bound.Port);
+        }
+
+        return bound;
     }
 
     private async Task<Connection> ConnectToAsync(

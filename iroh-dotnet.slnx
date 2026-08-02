@@ -6,9 +6,14 @@
   <Folder Name="/src/">
     <Project Path="src/Iroh.Base/Iroh.Base.csproj" />
     <Project Path="src/Iroh.Net/Iroh.Net.csproj" />
+    <Project Path="src/Iroh.Relay/Iroh.Relay.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Iroh.Base.Tests/Iroh.Base.Tests.csproj" />
     <Project Path="tests/Iroh.Net.Tests/Iroh.Net.Tests.csproj" />
+    <Project Path="tests/Iroh.Relay.Tests/Iroh.Relay.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Iroh.RelayServer/Iroh.RelayServer.csproj" />
   </Folder>
 </Solution>

@@ -73,6 +73,30 @@ public sealed class EndpointOptions
     /// </summary>
     public IList<IDiscovery> Discovery { get; } = [];
 
+    /// <summary>
+    /// The relay this endpoint connects to, used when a peer cannot be reached directly.
+    /// </summary>
+    /// <remarks>
+    /// Connecting to the relay happens in the background: binding never waits for it.
+    /// </remarks>
+    public Base.RelayUrl? RelayUrl { get; set; }
+
+    /// <summary>Tuning for the relay connection.</summary>
+    public Relay.RelayClientOptions? RelayClientOptions { get; set; }
+
+    /// <summary>
+    /// How long a dial waits for the relay to become usable before giving up on that path.
+    /// </summary>
+    public TimeSpan RelayConnectTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Skips direct addresses when dialling, forcing traffic through the relay.
+    /// </summary>
+    /// <remarks>
+    /// Only useful for testing relay behaviour on a machine where every address is reachable.
+    /// </remarks>
+    public bool ForceRelay { get; set; }
+
     /// <summary>An optional policy deciding which peers may connect.</summary>
     public IEndpointIdValidator? EndpointIdValidator { get; set; }
 

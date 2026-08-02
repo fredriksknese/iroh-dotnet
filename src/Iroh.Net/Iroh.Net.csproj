@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Iroh.Base\Iroh.Base.csproj" />
+    <ProjectReference Include="..\Iroh.Relay\Iroh.Relay.csproj" />
   </ItemGroup>
 
   <ItemGroup>
