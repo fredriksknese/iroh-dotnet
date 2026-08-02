@@ -57,11 +57,49 @@ dotnet run --project examples/EchoClient -- <ticket>
 | This repo | Upstream crate | What it does |
 | --- | --- | --- |
 | `src/Iroh.Base` | `iroh-base` | Endpoint identities, addresses, tickets, wire coding |
-| `src/Iroh.Net` | `iroh` | Endpoints, connections, protocol routing, discovery, the relay shim |
+| `src/Iroh.Net` | `iroh` | Endpoints, connections, protocol routing, discovery, hole-punching |
 | `src/Iroh.Relay` | `iroh-relay` | Relay client and server |
+| `src/Iroh.Blobs` | `iroh-blobs` | BLAKE3 content addressing and verified streaming |
+| `src/Iroh.Gossip` | `iroh-gossip` | Publish-subscribe over an epidemic broadcast tree |
 | `tools/Iroh.RelayServer` | `iroh-relay` binary | A runnable relay |
 
-More projects land as the later phases do: hole-punching, blobs and gossip.
+## Blobs
+
+Content-addressed transfer, where the receiver verifies every byte against the hash it asked for:
+
+```csharp
+var store = new MemoryBlobStore();
+var hash = store.Add(File.ReadAllBytes("photo.jpg"));
+
+// provider
+Router.Create(endpoint).Accept(BlobsProtocol.Alpn, new BlobsProtocol(store)).Spawn();
+
+// fetcher — throws if a single byte does not belong
+var bytes = await BlobsProtocol.GetAsync(endpoint, providerAddress, hash);
+```
+
+BLAKE3 is implemented in this repo rather than taken from a package, because verified streaming
+needs the chaining values of the hash tree and a library that returns only a final digest cannot
+provide them. It is checked against the official test vectors.
+
+## Gossip
+
+```csharp
+await using var gossip = new Gossip(endpoint);
+Router.Create(endpoint).Accept(Gossip.Alpn, gossip).Spawn();
+
+var topic = gossip.Subscribe(TopicId.FromName("my-app/chat"), [bootstrapPeer]);
+await topic.BroadcastAsync("hello everyone"u8.ToArray());
+
+await foreach (var e in topic.ReadAllAsync())
+{
+    if (e is GossipEvent.Received received) { /* ... */ }
+}
+```
+
+Membership follows HyParView and broadcast follows Plumtree, both in a state machine that has no
+sockets and no clock of its own — which is what makes the forty-node simulations in the tests
+possible.
 
 ## Relays
 
@@ -111,12 +149,16 @@ follows iroh's design.
 
 ## Design notes
 
-The upstream issue tracker is treated as a source of requirements: bugs that a fresh
-implementation can avoid by construction are designed out rather than reimplemented. Bounded
-queues everywhere, a TTL on every peer-keyed cache, a timeout and cancellation token on every
-network call, local and link-local addresses kept as connection candidates, and errors that say
-what to do about them. `docs/upstream-issues.md` maps each open upstream issue to how this
-implementation addresses it, or why it does not apply.
+[`docs/architecture.md`](docs/architecture.md) explains the identity binding, the loopback shim
+that lets a live connection move from relay to direct without QUIC noticing, and how
+hole-punching works.
+
+The upstream issue tracker is treated as a source of requirements: bugs that come from a decision
+made years ago can be designed out instead of reimplemented and then fixed. Bounded queues
+everywhere, a TTL on every peer-keyed cache, a timeout and cancellation token on every network
+call, local and link-local addresses kept as connection candidates, and errors that say what to do
+about them. [`docs/upstream-issues.md`](docs/upstream-issues.md) maps every open upstream issue to
+how this implementation addresses it, tracks it, or why it does not apply.
 
 ## Licence
 
