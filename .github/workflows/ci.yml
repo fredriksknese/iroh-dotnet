@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      # QUIC needs libmsquic on Linux; Windows runners already ship the Schannel-backed provider.
+      - name: Install libmsquic
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmsquic
+
+      - name: Restore
+        run: dotnet restore iroh-dotnet.slnx
+
+      - name: Build
+        run: dotnet build iroh-dotnet.slnx -c Release --no-restore
+
+      - name: Test
+        run: dotnet test iroh-dotnet.slnx -c Release --no-build --logger "console;verbosity=normal"

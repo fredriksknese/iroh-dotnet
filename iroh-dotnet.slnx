@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/examples/">
+    <Project Path="examples/EchoClient/EchoClient.csproj" />
+    <Project Path="examples/EchoServer/EchoServer.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Iroh.Base/Iroh.Base.csproj" />
+    <Project Path="src/Iroh.Net/Iroh.Net.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Iroh.Base.Tests/Iroh.Base.Tests.csproj" />
+    <Project Path="tests/Iroh.Net.Tests/Iroh.Net.Tests.csproj" />
+  </Folder>
+</Solution>

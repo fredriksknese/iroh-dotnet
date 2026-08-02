@@ -1,0 +1,23 @@
+<Project>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <Authors>iroh-dotnet contributors</Authors>
+    <Product>iroh-dotnet</Product>
+    <RepositoryUrl>https://github.com/fredriksknese/iroh-dotnet</RepositoryUrl>
+    <PackageLicenseExpression>Apache-2.0 OR MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <!-- Library projects get XML docs; examples, tools and tests do not need them. -->
+  <PropertyGroup Condition="'$(IsLibraryProject)' == 'true'">
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>
