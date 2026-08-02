@@ -56,7 +56,17 @@ public sealed class Endpoint : IAsyncDisposable
             };
 
             _relayClient = RelayClient.Start(relayUrl, secretKey, relayOptions);
-            _magicSocket = new MagicSocket(_relayClient, GetInjectTarget(listener), _logger);
+            _magicSocket = new MagicSocket(
+                secretKey,
+                _relayClient,
+                GetInjectTarget(listener),
+                new MagicSocketOptions
+                {
+                    EnableHolePunching = options.EnableHolePunching,
+                    AddressFilter = options.AddressFilter,
+                    TimeProvider = options.TimeProvider,
+                },
+                _logger);
         }
 
         if (listener is not null)
@@ -114,6 +124,16 @@ public sealed class Endpoint : IAsyncDisposable
     /// How this endpoint's relay sees its public address, once the relay connection is up.
     /// </summary>
     public IPEndPoint? ObservedAddress => _relayClient?.ObservedAddress;
+
+    /// <summary>
+    /// The addresses this endpoint offers to peers for hole-punching, after filtering.
+    /// </summary>
+    public IReadOnlyList<IPEndPoint> HolePunchingCandidates => _magicSocket?.LocalCandidates ?? [];
+
+    /// <summary>
+    /// The direct address in use for a peer, or null while its traffic still goes via the relay.
+    /// </summary>
+    public IPEndPoint? GetDirectAddress(EndpointId peer) => _magicSocket?.GetDirectAddress(peer);
 
     /// <summary>A ticket carrying <see cref="Address"/>.</summary>
     public EndpointTicket Ticket => new(Address);
@@ -396,6 +416,10 @@ public sealed class Endpoint : IAsyncDisposable
         // QUIC dials a loopback address; the shim behind it is what actually reaches the peer.
         var dialAddress = magic.GetDialAddress(peer);
         _logger.LogDebug("Dialling {Peer} through relay {Relay}.", peer, relay.Url);
+
+        // Start hole-punching straight away rather than after the connection settles: the sooner
+        // a direct path exists, the less traffic the relay carries.
+        magic.StartHolePunching(peer);
 
         return await ConnectToAsync(dialAddress, peer, alpn, cancellationToken).ConfigureAwait(false);
     }

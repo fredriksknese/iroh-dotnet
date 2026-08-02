@@ -267,6 +267,87 @@ public class RelayedConnectionTests
     }
 
     [Fact]
+    public async Task ARelayedConnectionUpgradesItselfToADirectPath()
+    {
+        // The behaviour iroh exists for: start on the relay, then get off it. Both endpoints are
+        // on the same host here, so hole-punching should succeed almost immediately.
+        await using var relay = await TestRelay.StartAsync();
+
+        var serverOptions = new EndpointOptions
+        {
+            BindAddress = new IPEndPoint(IPAddress.Loopback, 0),
+            RelayUrl = relay.Url,
+            ConnectTimeout = TimeSpan.FromSeconds(30),
+        };
+        serverOptions.Alpns.Add(EchoAlpn);
+
+        await using var server = await Endpoint.BindAsync(serverOptions, Ct);
+
+        await using var client = await Endpoint.BindAsync(
+            new EndpointOptions
+            {
+                BindAddress = new IPEndPoint(IPAddress.Loopback, 0),
+                RelayUrl = relay.Url,
+                ConnectTimeout = TimeSpan.FromSeconds(30),
+                ForceRelay = true,
+            },
+            Ct);
+
+        await WaitForAsync(() => server.IsOnline && client.IsOnline, TimeSpan.FromSeconds(15));
+
+        Assert.NotEmpty(client.HolePunchingCandidates);
+
+        var serving = Task.Run(
+            async () =>
+            {
+                await using var accepted = await server.AcceptAsync(Ct);
+                await using var stream = await accepted.AcceptStreamAsync(Ct);
+                await stream.CopyToAsync(stream, Ct);
+                stream.CompleteWrites();
+            },
+            TestContext.Current.CancellationToken);
+
+        await using var connection = await client.ConnectAsync(
+            new EndpointAddr(server.EndpointId, relayUrl: relay.Url),
+            EchoAlpn,
+            Ct);
+
+        var upgraded = await WaitForAsync(
+            () => client.GetDirectAddress(server.EndpointId) is not null,
+            TimeSpan.FromSeconds(20));
+
+        Assert.True(upgraded, "the connection never left the relay");
+
+        // And the connection keeps working across the switch, which is the whole point of hiding
+        // the path change from QUIC.
+        await using var stream = await connection.OpenBidirectionalStreamAsync(Ct);
+        await stream.WriteAsync("still here"u8.ToArray(), Ct);
+        stream.CompleteWrites();
+
+        using var echoed = new MemoryStream();
+        await stream.CopyToAsync(echoed, Ct);
+
+        Assert.Equal("still here", Encoding.UTF8.GetString(echoed.ToArray()));
+        await serving;
+    }
+
+    private static async Task<bool> WaitForAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return true;
+            }
+
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+
+        return condition();
+    }
+
+    [Fact]
     public async Task AnEndpointWithoutARelayIsNotOnline()
     {
         // n0-computer/iroh#3713 asks what "online" actually means. Here it means exactly one

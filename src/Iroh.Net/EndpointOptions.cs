@@ -97,6 +97,16 @@ public sealed class EndpointOptions
     /// </remarks>
     public bool ForceRelay { get; set; }
 
+    /// <summary>
+    /// Whether to try to replace relayed paths with direct ones.
+    /// </summary>
+    public bool EnableHolePunching { get; set; } = true;
+
+    /// <summary>
+    /// The single filter applied to every address this endpoint advertises or probes.
+    /// </summary>
+    public AddressFilter AddressFilter { get; set; } = new();
+
     /// <summary>An optional policy deciding which peers may connect.</summary>
     public IEndpointIdValidator? EndpointIdValidator { get; set; }
 
