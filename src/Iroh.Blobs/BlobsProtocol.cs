@@ -1,0 +1,306 @@
+using System.Collections.Concurrent;
+using Iroh.Base;
+using Iroh.Base.Coding;
+using Iroh.Net;
+using Iroh.Net.Protocol;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Iroh.Blobs;
+
+/// <summary>Where blobs live.</summary>
+public interface IBlobStore
+{
+    /// <summary>Stores a blob and returns its hash.</summary>
+    Hash Add(ReadOnlySpan<byte> data);
+
+    /// <summary>Retrieves a blob, or returns false when it is not held here.</summary>
+    bool TryGet(Hash hash, out ReadOnlyMemory<byte> data);
+
+    /// <summary>Whether a blob is held here.</summary>
+    bool Contains(Hash hash);
+}
+
+/// <summary>An in-memory blob store.</summary>
+public sealed class MemoryBlobStore : IBlobStore
+{
+    private readonly ConcurrentDictionary<Hash, ReadOnlyMemory<byte>> _blobs = new();
+
+    /// <summary>How many blobs are stored.</summary>
+    public int Count => _blobs.Count;
+
+    /// <inheritdoc/>
+    public Hash Add(ReadOnlySpan<byte> data)
+    {
+        var hash = Hash.Of(data);
+        _blobs[hash] = data.ToArray();
+        return hash;
+    }
+
+    /// <inheritdoc/>
+    public bool TryGet(Hash hash, out ReadOnlyMemory<byte> data) => _blobs.TryGetValue(hash, out data);
+
+    /// <inheritdoc/>
+    public bool Contains(Hash hash) => _blobs.ContainsKey(hash);
+}
+
+/// <summary>Serves blobs to peers that ask for them by hash.</summary>
+/// <remarks>
+/// The request is a hash; the response is a BLAKE3 verified stream, so the requester validates
+/// every byte against the hash it asked for and never has to trust the provider.
+/// </remarks>
+public sealed class BlobsProtocol : IProtocolHandler
+{
+    /// <summary>The ALPN this protocol negotiates.</summary>
+    public const string Alpn = "irohnet/blobs/0";
+
+    private const byte RequestGet = 1;
+    private const byte ResponseFound = 1;
+    private const byte ResponseNotFound = 2;
+    private const byte ResponseComplete = 3;
+
+    private readonly IBlobStore _store;
+    private readonly ILogger _logger;
+
+    /// <summary>Creates a handler serving from <paramref name="store"/>.</summary>
+    public BlobsProtocol(IBlobStore store, ILoggerFactory? loggerFactory = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        _store = store;
+        _logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger<BlobsProtocol>();
+    }
+
+    /// <summary>The store this handler serves from.</summary>
+    public IBlobStore Store => _store;
+
+    /// <inheritdoc/>
+    public async Task AcceptAsync(Connection connection, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        await using var stream = await connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
+
+        var request = new byte[1 + Hash.Size];
+        await stream.ReadExactlyAsync(request, cancellationToken).ConfigureAwait(false);
+
+        if (request[0] != RequestGet)
+        {
+            throw new IrohProtocolException($"Unknown blob request type {request[0]}.");
+        }
+
+        var hash = new Hash(request.AsSpan(1));
+
+        if (!_store.TryGet(hash, out var data))
+        {
+            _logger.LogDebug("{Peer} asked for {Hash}, which we do not have.", connection.RemoteEndpointId, hash);
+            await stream.WriteAsync(new byte[] { ResponseNotFound }, cancellationToken).ConfigureAwait(false);
+            stream.CompleteWrites();
+            await WaitForCompletionAsync(stream, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await stream.WriteAsync(new byte[] { ResponseFound }, cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(VerifiedStream.Encode(data.Span), cancellationToken).ConfigureAwait(false);
+        stream.CompleteWrites();
+
+        // Wait for the requester to say it has everything. Returning as soon as the last write is
+        // queued lets the router dispose the connection with packets still in flight, which the
+        // requester sees as an abort rather than a finished transfer.
+        await WaitForCompletionAsync(stream, cancellationToken).ConfigureAwait(false);
+
+        _logger.LogDebug("Served {Bytes} bytes of {Hash} to {Peer}.", data.Length, hash, connection.RemoteEndpointId);
+    }
+
+    /// <summary>
+    /// Waits for the requester to close its side of the stream, which it does once it has the
+    /// whole blob.
+    /// </summary>
+    private static async Task WaitForCompletionAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var acknowledgement = new byte[1];
+            while (await stream.ReadAsync(acknowledgement, cancellationToken).ConfigureAwait(false) > 0)
+            {
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The requester going away mid-transfer is normal and not worth surfacing.
+        }
+    }
+
+    /// <summary>
+    /// Fetches a blob over an existing connection, verifying it against <paramref name="hash"/>.
+    /// </summary>
+    public static async Task<byte[]> GetAsync(
+        Connection connection,
+        Hash hash,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        await using var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var request = new byte[1 + Hash.Size];
+        request[0] = RequestGet;
+        hash.Span.CopyTo(request.AsSpan(1));
+
+        // The send side stays open until the blob has been received, so the provider knows when it
+        // is safe to close.
+        await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        var status = new byte[1];
+        await stream.ReadExactlyAsync(status, cancellationToken).ConfigureAwait(false);
+
+        if (status[0] == ResponseNotFound)
+        {
+            stream.CompleteWrites();
+            throw new BlobNotFoundException(hash, connection.RemoteEndpointId);
+        }
+
+        if (status[0] != ResponseFound)
+        {
+            stream.CompleteWrites();
+            throw new IrohProtocolException($"Unexpected blob response status {status[0]}.");
+        }
+
+        var blob = await VerifiedStream.DecodeAsync(stream, hash, cancellationToken).ConfigureAwait(false);
+
+        await stream.WriteAsync(new byte[] { ResponseComplete }, cancellationToken).ConfigureAwait(false);
+        stream.CompleteWrites();
+
+        return blob;
+    }
+
+    /// <summary>Dials <paramref name="address"/> and fetches one blob.</summary>
+    public static async Task<byte[]> GetAsync(
+        Endpoint endpoint,
+        EndpointAddr address,
+        Hash hash,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        await using var connection = await endpoint.ConnectAsync(address, Alpn, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await GetAsync(connection, hash, cancellationToken).ConfigureAwait(false);
+    }
+}
+
+/// <summary>The provider does not have the requested blob.</summary>
+public sealed class BlobNotFoundException : IrohException
+{
+    /// <summary>Creates the exception.</summary>
+    public BlobNotFoundException(Hash hash, EndpointId provider)
+        : base($"{provider.ToShortString()} does not have blob {hash}.")
+    {
+        Hash = hash;
+        Provider = provider;
+    }
+
+    /// <summary>The blob that was requested.</summary>
+    public Hash Hash { get; }
+
+    /// <summary>The endpoint that was asked.</summary>
+    public EndpointId Provider { get; }
+}
+
+/// <summary>
+/// A ticket carrying everything needed to fetch one blob: where the provider is, and what to ask
+/// for.
+/// </summary>
+public sealed class BlobTicket : Ticket
+{
+    /// <summary>The prefix used by blob tickets.</summary>
+    public const string TicketPrefix = "blob";
+
+    /// <summary>Creates a ticket.</summary>
+    public BlobTicket(EndpointAddr address, Hash hash)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        Address = address;
+        Hash = hash;
+    }
+
+    /// <summary>Where to fetch the blob from.</summary>
+    public EndpointAddr Address { get; }
+
+    /// <summary>The blob to fetch.</summary>
+    public Hash Hash { get; }
+
+    /// <inheritdoc/>
+    public override string Prefix => TicketPrefix;
+
+    /// <inheritdoc/>
+    protected override void WriteBody(BufferWriter writer)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+
+        writer.WriteBytes(Hash.Span);
+        writer.WriteEndpointId(Address.EndpointId);
+        writer.WriteVarInt((ulong)Address.DirectAddresses.Length);
+        foreach (var direct in Address.DirectAddresses)
+        {
+            writer.WriteIPEndPoint(direct);
+        }
+
+        writer.WriteString(Address.RelayUrl?.ToString() ?? string.Empty);
+    }
+
+    /// <summary>Parses a blob ticket.</summary>
+    public static BlobTicket Parse(string ticket)
+    {
+        var body = DecodeBody(ticket, TicketPrefix);
+
+        try
+        {
+            var reader = new BufferReader(body);
+            var hash = new Hash(reader.ReadBytes(Hash.Size));
+            var endpointId = reader.ReadEndpointId();
+
+            var count = reader.ReadVarInt();
+            var addresses = new List<System.Net.IPEndPoint>((int)Math.Min(count, 64));
+            for (ulong i = 0; i < count; i++)
+            {
+                addresses.Add(reader.ReadIPEndPoint());
+            }
+
+            var relayText = reader.ReadString();
+            RelayUrl? relayUrl = null;
+            if (relayText.Length > 0 && !RelayUrl.TryParse(relayText, out relayUrl))
+            {
+                throw new FormatException($"Ticket carries an invalid relay url '{relayText}'.");
+            }
+
+            return new BlobTicket(new EndpointAddr(endpointId, addresses, relayUrl), hash);
+        }
+        catch (Exception ex) when (ex is IrohProtocolException or ArgumentException)
+        {
+            throw new FormatException("Ticket body is malformed.", ex);
+        }
+    }
+
+    /// <summary>Parses a blob ticket, returning false instead of throwing.</summary>
+    public static bool TryParse(string? ticket, out BlobTicket? blobTicket)
+    {
+        blobTicket = null;
+        if (string.IsNullOrEmpty(ticket))
+        {
+            return false;
+        }
+
+        try
+        {
+            blobTicket = Parse(ticket);
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+}
