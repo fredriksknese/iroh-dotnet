@@ -80,15 +80,25 @@ public sealed class BlobsProtocol : IProtocolHandler
 
         await using var stream = await connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
 
-        var request = new byte[1 + Hash.Size];
-        await stream.ReadExactlyAsync(request, cancellationToken).ConfigureAwait(false);
+        var header = new byte[2 + Hash.Size];
+        await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
 
-        if (request[0] != RequestGet)
+        if (header[0] != RequestGet)
         {
-            throw new IrohProtocolException($"Unknown blob request type {request[0]}.");
+            throw new IrohProtocolException($"Unknown blob request type {header[0]}.");
         }
 
-        var hash = new Hash(request.AsSpan(1));
+        var hash = new Hash(header.AsSpan(1, Hash.Size));
+        var range = ChunkRange.All;
+
+        if (header[^1] == 1)
+        {
+            var bounds = new byte[16];
+            await stream.ReadExactlyAsync(bounds, cancellationToken).ConfigureAwait(false);
+            range = new ChunkRange(
+                System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bounds),
+                System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bounds.AsSpan(8)));
+        }
 
         if (!_store.TryGet(hash, out var data))
         {
@@ -100,7 +110,12 @@ public sealed class BlobsProtocol : IProtocolHandler
         }
 
         await stream.WriteAsync(new byte[] { ResponseFound }, cancellationToken).ConfigureAwait(false);
-        await stream.WriteAsync(VerifiedStream.Encode(data.Span), cancellationToken).ConfigureAwait(false);
+
+        var encoded = range.IsAll
+            ? VerifiedStream.Encode(data.Span)
+            : VerifiedStream.EncodeRange(data.Span, range);
+
+        await stream.WriteAsync(encoded, cancellationToken).ConfigureAwait(false);
         stream.CompleteWrites();
 
         // Wait for the requester to say it has everything. Returning as soon as the last write is
@@ -140,12 +155,38 @@ public sealed class BlobsProtocol : IProtocolHandler
     {
         ArgumentNullException.ThrowIfNull(connection);
 
+        var result = await GetRangeAsync(connection, hash, ChunkRange.All, cancellationToken)
+            .ConfigureAwait(false);
+
+        return result.Data;
+    }
+
+    /// <summary>
+    /// Fetches part of a blob, verified against <paramref name="hash"/> just as a whole blob is.
+    /// </summary>
+    public static async Task<VerifiedRange> GetRangeAsync(
+        Connection connection,
+        Hash hash,
+        ChunkRange range,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
         await using var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var request = new byte[1 + Hash.Size];
+        var request = new byte[2 + Hash.Size + (range.IsAll ? 0 : 16)];
         request[0] = RequestGet;
         hash.Span.CopyTo(request.AsSpan(1));
+        request[1 + Hash.Size] = (byte)(range.IsAll ? 0 : 1);
+
+        if (!range.IsAll)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(
+                request.AsSpan(2 + Hash.Size), range.Start);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(
+                request.AsSpan(10 + Hash.Size), range.End);
+        }
 
         // The send side stays open until the blob has been received, so the provider knows when it
         // is safe to close.
@@ -167,7 +208,8 @@ public sealed class BlobsProtocol : IProtocolHandler
             throw new IrohProtocolException($"Unexpected blob response status {status[0]}.");
         }
 
-        var blob = await VerifiedStream.DecodeAsync(stream, hash, cancellationToken).ConfigureAwait(false);
+        var blob = await VerifiedStream.DecodeRangeAsync(stream, hash, range, cancellationToken)
+            .ConfigureAwait(false);
 
         await stream.WriteAsync(new byte[] { ResponseComplete }, cancellationToken).ConfigureAwait(false);
         stream.CompleteWrites();

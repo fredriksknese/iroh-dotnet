@@ -33,6 +33,11 @@ public sealed class GossipOptions
     /// <summary>How often peers exchange samples of who they know.</summary>
     public TimeSpan ShuffleInterval { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How often a node with no neighbours retries its bootstrap peers.
+    /// </summary>
+    public TimeSpan RejoinInterval { get; set; } = TimeSpan.FromSeconds(2);
+
     /// <summary>How many events may queue per topic before the oldest are dropped.</summary>
     public int EventQueueCapacity { get; set; } = 256;
 
@@ -103,6 +108,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         if (peers.Count > 0)
         {
+            state.SetBootstrap(peers);
             ApplyAsync(state, state.Protocol.Join(peers), _shutdown.Token).Forget(_logger);
         }
 
@@ -279,16 +285,42 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
     private async Task MaintainAsync(CancellationToken cancellationToken)
     {
+        var sinceShuffle = TimeSpan.Zero;
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(_options.ShuffleInterval, _options.TimeProvider, cancellationToken)
+                await Task.Delay(_options.RejoinInterval, _options.TimeProvider, cancellationToken)
                     .ConfigureAwait(false);
+
+                sinceShuffle += _options.RejoinInterval;
 
                 foreach (var topic in _topics.Values)
                 {
-                    await ApplyAsync(topic, topic.Protocol.Shuffle(), cancellationToken).ConfigureAwait(false);
+                    // A bootstrap join that failed — a dial that timed out under load, a peer that
+                    // was not up yet — used to leave this node alone on the topic forever, because
+                    // nothing ever tried again.
+                    if (topic.Protocol.ActiveView.Count == 0 && topic.Bootstrap.Count > 0)
+                    {
+                        foreach (var peer in topic.Bootstrap)
+                        {
+                            _unreachable.TryRemove(peer, out _);
+                        }
+
+                        await ApplyAsync(topic, topic.Protocol.Join(topic.Bootstrap), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (sinceShuffle >= _options.ShuffleInterval)
+                    {
+                        await ApplyAsync(topic, topic.Protocol.Shuffle(), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (sinceShuffle >= _options.ShuffleInterval)
+                {
+                    sinceShuffle = TimeSpan.Zero;
                 }
             }
         }
@@ -348,6 +380,11 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
         public TopicId Topic { get; } = topic;
 
         public GossipState Protocol { get; } = protocol;
+
+        /// <summary>Peers to fall back on when this node has no neighbours.</summary>
+        public IReadOnlyList<EndpointId> Bootstrap { get; private set; } = [];
+
+        public void SetBootstrap(IReadOnlyList<EndpointId> peers) => Bootstrap = peers;
 
         public ChannelReader<GossipEvent> Events => _events.Reader;
 

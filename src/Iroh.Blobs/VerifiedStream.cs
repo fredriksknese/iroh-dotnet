@@ -39,11 +39,42 @@ public static class VerifiedStream
         return buffer.ToArray();
     }
 
-    private static void EncodeSubtree(Stream output, ReadOnlySpan<byte> data, ulong chunkIndex)
+    /// <summary>
+    /// Encodes only the part of <paramref name="data"/> covering
+    /// <paramref name="range"/>, plus the tree nodes needed to verify it against the root hash.
+    /// </summary>
+    /// <remarks>
+    /// This is what makes partial fetches possible without weakening verification: subtrees
+    /// outside the range are represented only by their chaining values, which the parent node
+    /// already commits to, so the receiver still checks the bytes it does receive all the way up
+    /// to the hash it asked for.
+    /// </remarks>
+    public static byte[] EncodeRange(ReadOnlySpan<byte> data, ChunkRange range)
     {
+        using var buffer = new MemoryStream();
+
+        Span<byte> length = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(length, (ulong)data.Length);
+        buffer.Write(length);
+
+        EncodeSubtree(buffer, data, 0, range);
+        return buffer.ToArray();
+    }
+
+    private static void EncodeSubtree(Stream output, ReadOnlySpan<byte> data, ulong chunkIndex) =>
+        EncodeSubtree(output, data, chunkIndex, ChunkRange.All);
+
+    private static void EncodeSubtree(Stream output, ReadOnlySpan<byte> data, ulong chunkIndex, ChunkRange range)
+    {
+        var chunkCount = ChunkCount(data.Length);
+
         if (data.Length <= Blake3.ChunkSize)
         {
-            output.Write(data);
+            if (range.Intersects(chunkIndex, chunkCount))
+            {
+                output.Write(data);
+            }
+
             return;
         }
 
@@ -55,9 +86,22 @@ public static class VerifiedStream
         Blake3.WriteWords(Blake3.HashSubtree(data[split..], chunkIndex + leftChunks, isRoot: false), children[32..]);
         output.Write(children);
 
-        EncodeSubtree(output, data[..split], chunkIndex);
-        EncodeSubtree(output, data[split..], chunkIndex + leftChunks);
+        // A subtree the caller did not ask for is left out entirely: the parent node above already
+        // commits to its hash, so skipping it costs nothing in verifiability.
+        if (range.Intersects(chunkIndex, leftChunks))
+        {
+            EncodeSubtree(output, data[..split], chunkIndex, range);
+        }
+
+        var rightChunks = chunkCount - leftChunks;
+        if (range.Intersects(chunkIndex + leftChunks, rightChunks))
+        {
+            EncodeSubtree(output, data[split..], chunkIndex + leftChunks, range);
+        }
     }
+
+    private static ulong ChunkCount(long length) =>
+        length <= 0 ? 1 : (ulong)((length + Blake3.ChunkSize - 1) / Blake3.ChunkSize);
 
     /// <summary>
     /// Reads a verified stream, checking every node against <paramref name="expected"/>.
@@ -68,6 +112,25 @@ public static class VerifiedStream
     public static async Task<byte[]> DecodeAsync(
         Stream input,
         Hash expected,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await DecodeRangeAsync(input, expected, ChunkRange.All, cancellationToken)
+            .ConfigureAwait(false);
+
+        return result.Data;
+    }
+
+    /// <summary>
+    /// Reads a partial verified stream produced by <see cref="EncodeRange"/>.
+    /// </summary>
+    /// <returns>
+    /// The full blob length, and a buffer of that length in which only the requested range has
+    /// been filled in and verified.
+    /// </returns>
+    public static async Task<VerifiedRange> DecodeRangeAsync(
+        Stream input,
+        Hash expected,
+        ChunkRange range,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -90,10 +153,11 @@ public static class VerifiedStream
                 expected.Span.ToArray(),
                 chunkIndex: 0,
                 isRoot: true,
+                range,
                 cancellationToken)
             .ConfigureAwait(false);
 
-        return data;
+        return new VerifiedRange(data, length, range);
     }
 
     private static async Task DecodeSubtreeAsync(
@@ -104,6 +168,7 @@ public static class VerifiedStream
         byte[] expected,
         ulong chunkIndex,
         bool isRoot,
+        ChunkRange range,
         CancellationToken cancellationToken)
     {
         // The size of this subtree is known from the recursion, not derivable from the offset:
@@ -111,6 +176,11 @@ public static class VerifiedStream
         // on, so deriving it here would silently verify the wrong shape.
         if (length <= Blake3.ChunkSize)
         {
+            if (!range.Intersects(chunkIndex, ChunkCount(length)))
+            {
+                return;
+            }
+
             var chunk = destination.AsMemory(offset, length);
             await ReadExactlyAsync(input, chunk, cancellationToken).ConfigureAwait(false);
 
@@ -138,28 +208,39 @@ public static class VerifiedStream
 
         var leftChunks = Blake3.LeftChunkCount(length);
         var split = (int)(leftChunks * Blake3.ChunkSize);
+        var rightChunks = ChunkCount(length) - leftChunks;
 
-        await DecodeSubtreeAsync(
-                input,
-                destination,
-                offset,
-                split,
-                children[..32],
-                chunkIndex,
-                isRoot: false,
-                cancellationToken)
-            .ConfigureAwait(false);
+        // Mirrors the encoder exactly: a subtree outside the range contributed no bytes, so
+        // descending into it would read somebody else's data.
+        if (range.Intersects(chunkIndex, leftChunks))
+        {
+            await DecodeSubtreeAsync(
+                    input,
+                    destination,
+                    offset,
+                    split,
+                    children[..32],
+                    chunkIndex,
+                    isRoot: false,
+                    range,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
-        await DecodeSubtreeAsync(
-                input,
-                destination,
-                offset + split,
-                length - split,
-                children[32..],
-                chunkIndex + leftChunks,
-                isRoot: false,
-                cancellationToken)
-            .ConfigureAwait(false);
+        if (range.Intersects(chunkIndex + leftChunks, rightChunks))
+        {
+            await DecodeSubtreeAsync(
+                    input,
+                    destination,
+                    offset + split,
+                    length - split,
+                    children[32..],
+                    chunkIndex + leftChunks,
+                    isRoot: false,
+                    range,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     private static async Task ReadExactlyAsync(
