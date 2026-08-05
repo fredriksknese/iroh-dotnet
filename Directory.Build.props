@@ -9,15 +9,17 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Authors>iroh-dotnet contributors</Authors>
-    <Product>iroh-dotnet</Product>
-    <RepositoryUrl>https://github.com/fredriksknese/iroh-dotnet</RepositoryUrl>
-    <PackageLicenseExpression>Apache-2.0 OR MIT</PackageLicenseExpression>
   </PropertyGroup>
 
-  <!-- Library projects get XML docs; examples, tools and tests do not need them. -->
-  <PropertyGroup Condition="'$(IsLibraryProject)' == 'true'">
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  <PropertyGroup Label="Package">
+    <Version>0.1.0</Version>
+    <Authors>Fredrik Karlsson</Authors>
+    <Company>Virsimo</Company>
+    <Product>Virsimo.Iroh</Product>
+    <Copyright>Copyright (c) 2026 Fredrik Karlsson. All rights reserved.</Copyright>
+    <PackageProjectUrl>https://github.com/fredriksknese/Virsimo.Iroh</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/fredriksknese/Virsimo.Iroh</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
 </Project>

@@ -1,0 +1,85 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The package. It has no code of its own: it collects the five libraries and the native transport
+    into one thing to install, because they are only useful together and versioning them separately
+    would mean publishing five packages that must always match.
+  -->
+
+  <PropertyGroup>
+    <IsPackagingProject>true</IsPackagingProject>
+
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <!--
+      NU5128: the package has no build output of its own, by design.
+      NU1510: the logging abstractions come with the framework, but they still have to be declared
+      here because a consumer of a package that ships assemblies referencing them needs the
+      dependency recorded.
+    -->
+    <NoWarn>$(NoWarn);NU5128;NU1510</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <PackageId>Virsimo.Iroh</PackageId>
+    <Description>Networking by public key, for .NET. Dial a peer by its public key and get an authenticated QUIC connection, direct when the network allows it and through a relay when it does not. Wire compatible with Rust iroh: the transport is iroh's own, and identities, addresses and tickets are byte-for-byte what it produces. Includes content-addressed blob transfer with BLAKE3 verified streaming, gossip over an epidemic broadcast tree, and a relay server.</Description>
+    <PackageTags>iroh;p2p;quic;nat-traversal;hole-punching;peer-to-peer;networking;blake3;gossip;relay</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Symbols and source link">
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <!--
+    PrivateAssets keeps these out of the package's dependency list: their assemblies are in the
+    package itself, so a dependency on them would be a dependency on packages that do not exist.
+  -->
+  <ItemGroup>
+    <ProjectReference Include="..\Virsimo.Iroh.Base\Virsimo.Iroh.Base.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\Virsimo.Iroh.Net\Virsimo.Iroh.Net.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\Virsimo.Iroh.Relay\Virsimo.Iroh.Relay.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\Virsimo.Iroh.Blobs\Virsimo.Iroh.Blobs.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\Virsimo.Iroh.Gossip\Virsimo.Iroh.Gossip.csproj" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE.txt" Pack="true" PackagePath="\" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!--
+    What the referenced projects depend on has to be declared here instead, since consumers of this
+    package still need it at runtime.
+  -->
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <!--
+    The five assemblies and their docs, which is what an install actually gets.
+
+    Taken from this project's own output rather than from the resolved reference paths: those point
+    at reference assemblies, which carry the API and none of the code, so packing them would produce
+    a package that compiles against and then fails at runtime.
+  -->
+  <Target Name="PackLibraries" BeforeTargets="_GetPackageFiles">
+    <ItemGroup>
+      <_PackedLibrary Include="$(OutputPath)Virsimo.Iroh.*.dll" />
+      <_PackedLibrary Include="$(OutputPath)Virsimo.Iroh.*.xml" />
+      <None Include="@(_PackedLibrary)" Pack="true" PackagePath="lib\$(TargetFramework)" />
+    </ItemGroup>
+  </Target>
+
+  <Import Project="..\..\build\NativeTransport.targets" />
+
+</Project>

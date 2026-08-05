@@ -1,5 +1,5 @@
-using Iroh.Net;
-using Iroh.Net.Protocol;
+using Virsimo.Iroh.Net;
+using Virsimo.Iroh.Net.Protocol;
 
 // The counterpart to upstream iroh's echo example: accept connections on one ALPN and echo back
 // whatever arrives. Run this, copy the ticket it prints, and pass it to the EchoClient example.
@@ -13,8 +13,7 @@ await using var endpoint = await Endpoint.BindAsync(options);
 await using var router = Router.Create(endpoint)
     .Accept(Alpn, async (connection, cancellationToken) =>
     {
-        Console.WriteLine($"  <- connection from {connection.RemoteEndpointId.ToShortString()} " +
-                          $"at {connection.RemoteAddress}");
+        Console.WriteLine($"  <- connection from {connection.RemoteEndpointId.ToShortString()}");
 
         await using var stream = await connection.AcceptStreamAsync(cancellationToken);
         await stream.CopyToAsync(stream, cancellationToken);

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsLibraryProject>true</IsLibraryProject>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RootNamespace>Virsimo.Iroh.Blobs</RootNamespace>
+    <Description>Content-addressed blob transfer over iroh connections, with BLAKE3 verified streaming.</Description>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Virsimo.Iroh.Base\Virsimo.Iroh.Base.csproj" />
+    <ProjectReference Include="..\Virsimo.Iroh.Net\Virsimo.Iroh.Net.csproj" />
+  </ItemGroup>
+
+</Project>

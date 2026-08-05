@@ -1,26 +1,34 @@
 # Upstream issue ledger
 
 Every open issue on [n0-computer/iroh](https://github.com/n0-computer/iroh/issues) as of
-2026-08-03, and what iroh-dotnet does about it.
+2026-08-03, and what Virsimo.Iroh does about it.
 
-A greenfield implementation gets to treat a mature project's issue tracker as a requirements
-document. Bugs that come from a decision made years ago can be designed out instead of
-reimplemented and then fixed. That is what most of this table records.
+> **Much of this table is now historical.** It was written when the transport was managed code, and
+> a greenfield implementation could design a bug out instead of reimplementing and then fixing it.
+> The transport is now iroh's own, so every issue below the connection layer applies here exactly as
+> it applies upstream — inherited along with everything that made adopting it worthwhile. Rows that
+> named `MagicSocket`, the disco protocol or the managed discovery services describe code that no
+> longer exists, and are marked **Was addressed, now inherited**.
+>
+> The rows that still stand on their own are the ones about the layers that are still C#: queues,
+> timeouts, the relay server, gossip, blobs and error types.
 
-Three verdicts:
+Verdicts:
 
 - **Addressed** — the bug cannot occur here, and the code that ensures it is named.
-- **Tracked** — applies to us, not done yet, filed in [our tracker](https://github.com/fredriksknese/iroh-dotnet/issues).
+- **Was addressed, now inherited** — the managed transport avoided it; iroh's transport is subject
+  to it like any other iroh endpoint.
+- **Tracked** — applies to us, not done yet, filed in [our tracker](https://github.com/fredriksknese/Virsimo.Iroh/issues).
 - **N/A** — no analogue in this implementation, with the reason.
 
 ## Bounded resources and lifetimes
 
 | Upstream | Verdict | How |
 | --- | --- | --- |
-| [#4390](https://github.com/n0-computer/iroh/issues/4390) unbounded `pending_open_paths` growth | Addressed | Every queue is bounded with an explicit overflow policy: `EndpointOptions.AcceptQueueCapacity`, `RelayServerOptions.ClientSendQueueDepth`, `RelayClientOptions.*QueueDepth`, `GossipOptions.EventQueueCapacity`. Pending disco probes are capped in `MagicSocket.PeerPath.BeginPing`. |
+| [#4390](https://github.com/n0-computer/iroh/issues/4390) unbounded `pending_open_paths` growth | Was addressed, now inherited | Every queue is bounded with an explicit overflow policy: `EndpointOptions.AcceptQueueCapacity`, `RelayServerOptions.ClientSendQueueDepth`, `RelayClientOptions.*QueueDepth`, `GossipOptions.EventQueueCapacity`. Pending disco probes are capped in `MagicSocket.PeerPath.BeginPing`. |
 | [#4325](https://github.com/n0-computer/iroh/issues/4325) handshake datagrams dropped when an actor inbox saturates | Addressed | The accept queue applies backpressure (`BoundedChannelFullMode.Wait`) rather than dropping a peer that already completed a handshake. Relay queues drop payload traffic only. |
 | [#4309](https://github.com/n0-computer/iroh/issues/4309) datagram bursts after ~30 connections | Addressed | Same bounded queues; no per-connection unbounded buffering exists. |
-| [#4293](https://github.com/n0-computer/iroh/issues/4293) `mapped_addrs` cache never evicted | Addressed | `LocalSwarmDiscovery` expires records by TTL. `MagicSocket` keys state by peer and clears it on disposal. |
+| [#4293](https://github.com/n0-computer/iroh/issues/4293) `mapped_addrs` cache never evicted | Was addressed, now inherited | `LocalSwarmDiscovery` expires records by TTL. `MagicSocket` keys state by peer and clears it on disposal. |
 | [#3963](https://github.com/n0-computer/iroh/issues/3963) memory leak from instrumenting `Router::accept` | Addressed | `Router.Serve` registers a handler task and removes it when the task completes, so a handler that runs for the process lifetime costs one dictionary entry. |
 | [#3464](https://github.com/n0-computer/iroh/issues/3464), [#3565](https://github.com/n0-computer/iroh/issues/3565) memory growth over time | Addressed | Same bounded-everything rule; the gossip seen-set is bounded by `GossipConfig.SeenCapacity`. |
 | [#3391](https://github.com/n0-computer/iroh/issues/3391) tune per-client relay send queue | Addressed | `RelayServerOptions.ClientSendQueueDepth`, configurable, with drop counted in metrics. |
@@ -33,9 +41,9 @@ Three verdicts:
 | [#3462](https://github.com/n0-computer/iroh/issues/3462) invalid direct address causes a long delay | Addressed | Every dial runs inside a `TimeoutScope` bounded by `EndpointOptions.ConnectTimeout`. |
 | [#4049](https://github.com/n0-computer/iroh/issues/4049) server startup dominated by QADv6 timeouts | Addressed | `Endpoint.BindAsync` performs no probing and no discovery; the relay connects in the background. |
 | [#4246](https://github.com/n0-computer/iroh/issues/4246) `Endpoint::bind` takes 20+ seconds via the DNS resolver | Addressed | Same: binding does no name resolution. |
-| [#4077](https://github.com/n0-computer/iroh/issues/4077) QAD probes time out after 3s, too short for bad links | Addressed | Probe and path timings are configurable on `MagicSocketOptions`; nothing is hardcoded. |
-| [#4386](https://github.com/n0-computer/iroh/issues/4386) stagger QAD probes | Addressed | `MagicSocket.ProbeAsync` staggers by `ProbeStagger` instead of firing a burst. |
-| [#4369](https://github.com/n0-computer/iroh/issues/4369) opaque failure binding a tentative IPv6 address | Addressed | `Endpoint.ListenAsync` falls back to IPv4 with a warning that says what was lost; `MagicSocket.BindOuterSocket` does the same. |
+| [#4077](https://github.com/n0-computer/iroh/issues/4077) QAD probes time out after 3s, too short for bad links | Was addressed, now inherited | Probe and path timings are configurable on `MagicSocketOptions`; nothing is hardcoded. |
+| [#4386](https://github.com/n0-computer/iroh/issues/4386) stagger QAD probes | Was addressed, now inherited | `MagicSocket.ProbeAsync` staggers by `ProbeStagger` instead of firing a burst. |
+| [#4369](https://github.com/n0-computer/iroh/issues/4369) opaque failure binding a tentative IPv6 address | Was addressed, now inherited | `Endpoint.ListenAsync` falls back to IPv4 with a warning that says what was lost; `MagicSocket.BindOuterSocket` does the same. |
 | [#4289](https://github.com/n0-computer/iroh/issues/4289) failed socket rebind kills the endpoint driver | Addressed | Receive loops treat socket errors as per-iteration failures. A failed handshake no longer ends the accept loop either — test: `AFailedHandshakeDoesNotKillTheListener`. |
 | [#3532](https://github.com/n0-computer/iroh/issues/3532) DNS request timeout handling | Tracked | Applies once a DNS-based discovery provider exists. |
 
@@ -43,15 +51,15 @@ Three verdicts:
 
 | Upstream | Verdict | How |
 | --- | --- | --- |
-| [#4253](https://github.com/n0-computer/iroh/issues/4253) redundant IP paths to the same address | Addressed | `AddressFilter.Apply` deduplicates every candidate list. |
-| [#4292](https://github.com/n0-computer/iroh/issues/4292) impossible source×destination path pairs | Addressed | `MagicSocket.IsReachableFamily` refuses to probe a candidate the local socket cannot reach. |
+| [#4253](https://github.com/n0-computer/iroh/issues/4253) redundant IP paths to the same address | Was addressed, now inherited | `AddressFilter.Apply` deduplicates every candidate list. |
+| [#4292](https://github.com/n0-computer/iroh/issues/4292) impossible source×destination path pairs | Was addressed, now inherited | `MagicSocket.IsReachableFamily` refuses to probe a candidate the local socket cannot reach. |
 | [#4247](https://github.com/n0-computer/iroh/issues/4247) suboptimal relay-vs-direct choice on a LAN | Addressed | A verified direct path always displaces the relay; LAN addresses are probed first because they answer first. |
-| [#3457](https://github.com/n0-computer/iroh/issues/3457) local addresses ignored in `add_node_addr` | Addressed | `AddressFilter` keeps loopback, private and CGNAT ranges by default. Test: `KeepsLocalAddressesByDefault`. |
+| [#3457](https://github.com/n0-computer/iroh/issues/3457) local addresses ignored in `add_node_addr` | Was addressed, now inherited | `AddressFilter` keeps loopback, private and CGNAT ranges by default. Test: `KeepsLocalAddressesByDefault`. |
 | [#3541](https://github.com/n0-computer/iroh/issues/3541) accept link-local addresses | Addressed | Same filter, `AllowLinkLocal`. |
 | [#4280](https://github.com/n0-computer/iroh/issues/4280) use `local_ip` when initiating | Addressed | All direct traffic leaves from the single outer socket, so the source address is well defined. |
-| [#4424](https://github.com/n0-computer/iroh/issues/4424) direct path drops every 50–75s behind CGNAT | Addressed | `MagicSocket.MaintainPathsAsync` pings the active path and demotes it after `DeadPathTimeout`, then re-punches — rather than waiting for an idle timeout. |
+| [#4424](https://github.com/n0-computer/iroh/issues/4424) direct path drops every 50–75s behind CGNAT | Was addressed, now inherited | `MagicSocket.MaintainPathsAsync` pings the active path and demotes it after `DeadPathTimeout`, then re-punches — rather than waiting for an idle timeout. |
 | [#4070](https://github.com/n0-computer/iroh/issues/4070), [#3461](https://github.com/n0-computer/iroh/issues/3461) trouble holding/migrating direct connections | Addressed | Path changes happen inside the shim, so QUIC never migrates and cannot get stuck mid-migration. |
-| [#4399](https://github.com/n0-computer/iroh/issues/4399) `addr_filter` skips NAT-traversal candidates | Addressed | One `AddressFilter`, applied at enumeration, at discovery and at candidate probing. |
+| [#4399](https://github.com/n0-computer/iroh/issues/4399) `addr_filter` skips NAT-traversal candidates | Was addressed, now inherited | One `AddressFilter`, applied at enumeration, at discovery and at candidate probing. |
 | [#3463](https://github.com/n0-computer/iroh/issues/3463) reduce holepunching attempts when no direct path exists | Tracked | Probing currently retries on a fixed interval. |
 | [#4050](https://github.com/n0-computer/iroh/issues/4050) all paths from an EndpointAddr should be tried | Addressed | `Endpoint.ConnectAsync` tries every candidate before falling back to the relay. |
 | [#3861](https://github.com/n0-computer/iroh/issues/3861) `ConnectionState` assumes wrong path remote addresses | N/A | No multipath QUIC state to get wrong; the shim owns path state. |
@@ -67,7 +75,7 @@ Three verdicts:
 | --- | --- | --- |
 | [#3741](https://github.com/n0-computer/iroh/issues/3741) internet discovery despite a static provider | Addressed | `Endpoint.ResolveAsync` consults exactly the configured providers, in order, and stops at the first useful answer. |
 | [#3810](https://github.com/n0-computer/iroh/issues/3810) empty pkarr records published | Addressed | `IDiscovery.PublishAsync` implementations refuse addresses with no dialing information; `EndpointAddr.HasAddressingInformation` is the check. |
-| [#3945](https://github.com/n0-computer/iroh/issues/3945) mDNS advertising does not stop | Addressed | `LocalSwarmDiscovery.DisposeAsync` cancels the announce loop and closes every socket. |
+| [#3945](https://github.com/n0-computer/iroh/issues/3945) mDNS advertising does not stop | Was addressed, now inherited | `LocalSwarmDiscovery.DisposeAsync` cancels the announce loop and closes every socket. |
 | [#3533](https://github.com/n0-computer/iroh/issues/3533) mDNS multi-interface support | Addressed | Announcements go out on every multicast-capable interface. |
 | [#3682](https://github.com/n0-computer/iroh/issues/3682) advertise the relay url over mDNS | Addressed | The announcement carries the full `EndpointAddr`, relay url included. |
 | [#3713](https://github.com/n0-computer/iroh/issues/3713) `endpoint.online()` does not mean what it says | Addressed | `Endpoint.IsOnline` means one thing: a live relay connection, so peers that cannot see us directly can reach us. Documented on the property. |
@@ -96,7 +104,7 @@ Three verdicts:
 
 | Upstream | Verdict | How |
 | --- | --- | --- |
-| [#4459](https://github.com/n0-computer/iroh/issues/4459) host-provided time sources | Addressed | `TimeProvider` is injected through `EndpointOptions`, `RelayServerOptions`, `RelayClientOptions`, `GossipOptions` and `MagicSocketOptions`. |
+| [#4459](https://github.com/n0-computer/iroh/issues/4459) host-provided time sources | Was addressed, now inherited | `TimeProvider` is injected through `EndpointOptions`, `RelayServerOptions`, `RelayClientOptions`, `GossipOptions` and `MagicSocketOptions`. |
 | [#3849](https://github.com/n0-computer/iroh/issues/3849) support non-Ed25519 endpoint ids | Addressed | Everything signs and verifies through `ISignatureScheme`. The 32-byte `EndpointId` still assumes that key size, which is noted on the interface. |
 | [#3535](https://github.com/n0-computer/iroh/issues/3535) validate node ids before connecting | Addressed | `IEndpointIdValidator`, consulted before a connection reaches a protocol handler. |
 | [#3456](https://github.com/n0-computer/iroh/issues/3456) block a peer by address | Addressed | Same hook receives the remote `IPEndPoint`. |

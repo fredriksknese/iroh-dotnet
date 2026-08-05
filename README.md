@@ -1,13 +1,19 @@
-# iroh-dotnet
+# Virsimo.Iroh
 
-Networking by public key, in C#. A .NET implementation of [iroh](https://github.com/n0-computer/iroh):
-dial a peer by its public key, get a direct QUIC connection when the network allows it, and fall
-back to a relay when it does not.
+Networking by public key, for .NET. Dial a peer by its public key, get a direct QUIC connection when
+the network allows it, and fall back to a relay when it does not. Built on
+[iroh](https://github.com/n0-computer/iroh).
 
-> **Independent port,** not affiliated with [n0](https://n0.computer). Wire compatibility with
-> Rust iroh is the goal and is **partly done**: identities, addresses and tickets are byte-compatible
-> today, the transport is not, so iroh-dotnet endpoints still only talk to other iroh-dotnet
-> endpoints. [`docs/wire-compatibility.md`](docs/wire-compatibility.md) tracks it layer by layer.
+```
+dotnet add package Virsimo.Iroh
+```
+
+Connections interoperate with Rust iroh: the transport is iroh's own, reached through a native
+library, and identities, addresses and tickets are byte-for-byte what it produces. The blobs and
+gossip protocols are not there yet —
+[`docs/wire-compatibility.md`](docs/wire-compatibility.md) tracks it layer by layer.
+
+> Not affiliated with [n0](https://n0.computer).
 
 ## Quickstart
 
@@ -57,12 +63,13 @@ dotnet run --project examples/EchoClient -- <ticket>
 
 | This repo | Upstream crate | What it does |
 | --- | --- | --- |
-| `src/Iroh.Base` | `iroh-base` | Endpoint identities, addresses, tickets, wire coding |
-| `src/Iroh.Net` | `iroh` | Endpoints, connections, protocol routing, discovery, hole-punching |
-| `src/Iroh.Relay` | `iroh-relay` | Relay client and server |
-| `src/Iroh.Blobs` | `iroh-blobs` | BLAKE3 content addressing and verified streaming |
-| `src/Iroh.Gossip` | `iroh-gossip` | Publish-subscribe over an epidemic broadcast tree |
-| `tools/Iroh.RelayServer` | `iroh-relay` binary | A runnable relay |
+| `src/Virsimo.Iroh.Base` | `iroh-base` | Endpoint identities, addresses, tickets, wire coding |
+| `src/Virsimo.Iroh.Net` | `iroh` | Endpoints, connections, protocol routing |
+| `src/Virsimo.Iroh.Relay` | `iroh-relay` | Relay client and server |
+| `src/Virsimo.Iroh.Blobs` | `iroh-blobs` | BLAKE3 content addressing and verified streaming |
+| `src/Virsimo.Iroh.Gossip` | `iroh-gossip` | Publish-subscribe over an epidemic broadcast tree |
+| `native/iroh-quic-ffi` | — | The transport, behind a C ABI |
+| `tools/Virsimo.Iroh.RelayServer` | `iroh-relay` binary | A runnable relay |
 
 ## Blobs
 
@@ -104,37 +111,43 @@ possible.
 
 ## Relays
 
-When two endpoints cannot reach each other directly, they fall back to a relay. Point an endpoint
-at one and it connects in the background:
+When two endpoints cannot reach each other directly, they fall back to a relay. The default is to
+use none, so a peer on another network needs one named:
 
 ```csharp
+var options = new EndpointOptions { RelayMode = RelayMode.Default };   // n0's relays
+// or
 var options = new EndpointOptions { RelayUrl = new RelayUrl("https://relay.example.com") };
 ```
 
-`endpoint.IsOnline` is then true once the relay connection is up, meaning peers can reach this
-endpoint even from behind a NAT. The relay only ever sees ciphertext — the QUIC connection it
-carries is end-to-end encrypted between the endpoints.
+Connecting to a relay happens in the background — binding never waits for it. `endpoint.IsOnline`
+says whether it is up, and `WaitOnlineAsync` waits for it. The relay only ever sees ciphertext: the
+QUIC connection it carries is end-to-end encrypted between the endpoints, and it upgrades itself to
+a direct path when one can be found.
 
-Run your own:
+A relay server is included, but it speaks this repo's own protocol rather than iroh's, so the
+transport cannot use it yet — see [wire compatibility](docs/wire-compatibility.md).
 
 ```
-dotnet run --project tools/Iroh.RelayServer -- --urls http://0.0.0.0:8080
+dotnet run --project tools/Virsimo.Iroh.RelayServer -- --urls http://0.0.0.0:8080
 ```
-
-MsQuic owns its UDP socket and .NET offers no way to substitute a transport, so relayed traffic
-goes through a per-peer loopback shim (`MagicSocket`): QUIC dials a loopback address, and the shim
-forwards those datagrams over the relay. QUIC never sees the path change, which is what will let a
-later phase upgrade a live connection from relay to direct without a migration.
 
 ## Requirements
 
-.NET 10, and QUIC support: Windows 11 / Server 2022 or later, or `libmsquic` on Linux.
-`Endpoint.BindAsync` says so plainly if QUIC is unavailable.
+.NET 10, and a supported platform for the native transport: Windows x64, Linux x64 or arm64, or
+macOS on Apple silicon or Intel. The native library ships in the package; `Endpoint.BindAsync` says
+plainly if it cannot be loaded.
+
+Building from source additionally needs a Rust toolchain — the build runs `cargo` for you.
 
 ## Wire compatibility
 
-**Compatible today.** Endpoint identities, addresses and both kinds of ticket are byte-for-byte
-what Rust iroh produces, checked against iroh's own published vectors:
+Connections interoperate with Rust iroh, because the transport *is* iroh's: `native/iroh-quic-ffi`
+is a small Rust crate over the `iroh` crate, exposed as a C ABI, and everything above a connection
+is C#. So the QUIC extensions, the TLS raw public keys, the path selection and the relay client are
+not imitations of iroh's — they are iroh's.
+
+The addressing layer is compatible in its own right, checked against iroh's published byte vectors:
 
 - an endpoint id renders as 64 characters of lowercase hex, and parses from hex or base32;
 - an address is a sorted set of transport addresses — relay, IP, or a transport this build has
@@ -144,35 +157,22 @@ what Rust iroh produces, checked against iroh's own published vectors:
 
 So a ticket produced here can be pasted into a Rust iroh tool, and the other way round.
 
-**Not compatible yet: the transport, and everything on top of it.** iroh does not run on stock
-QUIC — it uses [`noq`](https://crates.io/crates/noq), n0's implementation, and negotiates the
-multipath and address-discovery extensions. It also authenticates with TLS *raw public keys*
-(RFC 7250) carrying an Ed25519 key. `System.Net.Quic` can do none of that, and on Windows it runs
-on Schannel, which rejects Ed25519 outright.
-
-That is why the transport is moving to `native/iroh-quic-ffi`, a Rust crate on `noq` whose TLS
-already matches iroh's. Until it is wired up, an endpoint here presents a self-signed **ECDSA
-P-256** certificate carrying its endpoint identity and an Ed25519 signature over the certificate's
-own public key. That signature is what makes the binding sound — only the holder of the endpoint
-identity can have chosen that TLS key — and both sides present one, so every connection is mutually
-authenticated by public key. It is sound, and it is not what iroh speaks.
-
+**Not yet compatible:** the blobs and gossip protocols, and the relay server included here.
 [`docs/wire-compatibility.md`](docs/wire-compatibility.md) has the layer-by-layer ledger and what
 each remaining piece needs.
 
 ## Design notes
 
-[`docs/architecture.md`](docs/architecture.md) explains the identity binding, the loopback shim
-that lets a live connection move from relay to direct without QUIC noticing, and how
-hole-punching works.
+[`docs/architecture.md`](docs/architecture.md) explains how the managed and native halves fit
+together.
 
 The upstream issue tracker is treated as a source of requirements: bugs that come from a decision
 made years ago can be designed out instead of reimplemented and then fixed. Bounded queues
-everywhere, a TTL on every peer-keyed cache, a timeout and cancellation token on every network
-call, local and link-local addresses kept as connection candidates, and errors that say what to do
+everywhere, a timeout and cancellation token on every network call, and errors that say what to do
 about them. [`docs/upstream-issues.md`](docs/upstream-issues.md) maps every open upstream issue to
 how this implementation addresses it, tracks it, or why it does not apply.
 
 ## Licence
 
-Dual-licensed under [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), matching upstream iroh.
+Proprietary — see [LICENSE.txt](LICENSE.txt). Third-party components, including iroh itself, are
+listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

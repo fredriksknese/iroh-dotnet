@@ -1,0 +1,24 @@
+<Solution>
+  <Folder Name="/examples/">
+    <Project Path="examples/EchoClient/EchoClient.csproj" />
+    <Project Path="examples/EchoServer/EchoServer.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Virsimo.Iroh/Virsimo.Iroh.csproj" />
+    <Project Path="src/Virsimo.Iroh.Base/Virsimo.Iroh.Base.csproj" />
+    <Project Path="src/Virsimo.Iroh.Blobs/Virsimo.Iroh.Blobs.csproj" />
+    <Project Path="src/Virsimo.Iroh.Gossip/Virsimo.Iroh.Gossip.csproj" />
+    <Project Path="src/Virsimo.Iroh.Net/Virsimo.Iroh.Net.csproj" />
+    <Project Path="src/Virsimo.Iroh.Relay/Virsimo.Iroh.Relay.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Virsimo.Iroh.Base.Tests/Virsimo.Iroh.Base.Tests.csproj" />
+    <Project Path="tests/Virsimo.Iroh.Blobs.Tests/Virsimo.Iroh.Blobs.Tests.csproj" />
+    <Project Path="tests/Virsimo.Iroh.Gossip.Tests/Virsimo.Iroh.Gossip.Tests.csproj" />
+    <Project Path="tests/Virsimo.Iroh.Net.Tests/Virsimo.Iroh.Net.Tests.csproj" />
+    <Project Path="tests/Virsimo.Iroh.Relay.Tests/Virsimo.Iroh.Relay.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Virsimo.Iroh.RelayServer/Virsimo.Iroh.RelayServer.csproj" />
+  </Folder>
+</Solution>

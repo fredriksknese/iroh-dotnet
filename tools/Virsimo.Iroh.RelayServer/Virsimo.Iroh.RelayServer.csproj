@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Iroh.Tools.RelayServer</RootNamespace>
+    <AssemblyName>iroh-relay</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Virsimo.Iroh.Relay\Virsimo.Iroh.Relay.csproj" />
+  </ItemGroup>
+
+</Project>

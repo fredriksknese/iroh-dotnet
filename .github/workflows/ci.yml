@@ -1,13 +1,35 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
+  native:
+    name: native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/iroh-quic-ffi
+
+      - name: Test
+        working-directory: native/iroh-quic-ffi
+        run: cargo test --release
+
   build:
+    name: build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -21,18 +43,18 @@ jobs:
         with:
           global-json-file: global.json
 
-      # QUIC needs libmsquic on Linux; Windows runners already ship the Schannel-backed provider.
-      - name: Install libmsquic
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libmsquic
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/iroh-quic-ffi
 
       - name: Restore
-        run: dotnet restore iroh-dotnet.slnx
+        run: dotnet restore Virsimo.Iroh.slnx
 
+      # This builds the native transport as a side effect, which the tests then load.
       - name: Build
-        run: dotnet build iroh-dotnet.slnx -c Release --no-restore
+        run: dotnet build Virsimo.Iroh.slnx -c Release --no-restore
 
       - name: Test
-        run: dotnet test iroh-dotnet.slnx -c Release --no-build --logger "console;verbosity=normal"
+        run: dotnet test Virsimo.Iroh.slnx -c Release --no-build --logger "console;verbosity=normal"

@@ -1,119 +1,95 @@
 # Architecture
 
-How iroh-dotnet is put together, and where it currently differs from Rust iroh.
+How Virsimo.Iroh is put together.
 
-Which of these differences are deliberate and which are simply not done yet is tracked in
-[the wire compatibility ledger](wire-compatibility.md). Everything in this document below the
-identity layer describes the managed transport, which is on its way out: iroh runs on a QUIC
-`System.Net.Quic` cannot imitate, so the transport is moving to `native/iroh-quic-ffi`.
-
-## The two constraints that shaped everything
-
-**1. .NET QUIC cannot do raw public keys.** iroh authenticates connections with TLS raw public keys
-(RFC 7250) carrying an Ed25519 endpoint key. `System.Net.Quic` exposes no RFC 7250 path, and on
-Windows it runs on Schannel, which rejects Ed25519 certificates outright.
-
-**2. MsQuic owns its UDP socket.** iroh's socket layer sits underneath QUIC and decides, per packet,
-which path it goes out on. .NET offers no way to give QUIC a transport.
-
-Both are constraints on *managed* QUIC, which is why they stop applying once the native transport
-lands rather than being permanent facts about the port.
-
-## Identity binding
-
-An endpoint presents a self-signed **ECDSA P-256** certificate — a key type every platform TLS
-stack supports — carrying a certificate extension (`EndpointCertificate.BindingOid`) with:
-
-- the endpoint's public key, and
-- an Ed25519 signature over the certificate's own SubjectPublicKeyInfo.
-
-That signature is the load-bearing part. It proves the holder of the endpoint identity chose this
-exact TLS key, so an attacker cannot present someone else's identity alongside a key they control.
-Lifting the extension out of another endpoint's certificate and pasting it onto your own fails,
-which is what `RejectsAStolenIdentityBinding` tests.
-
-Both sides present one, so every connection is mutually authenticated by public key. The client
-additionally checks that the identity it got is the identity it dialled.
-
-Three practical notes. The certificate carries both `serverAuth` and `clientAuth` EKUs, because
-Schannel refuses a certificate for client authentication without the latter. On Windows the
-private key has to round-trip through a PKCS#12 blob into a key container, because Schannel cannot
-use a key that exists only in memory; elsewhere an ephemeral key is used. And the subject
-alternative name is the endpoint's iroh server name — its identity in DNSSEC base32 under
-`.iroh.invalid`, as `EndpointName` builds it — which is the one part of this certificate that is
-already what iroh expects.
-
-## MagicSocket: a loopback shim
-
-Since QUIC cannot be handed a transport, the shim sits *beside* it:
+## The split
 
 ```
-  application
-      │
-   QUIC (MsQuic)                    ┌── relay websocket ──▶ relay server ──▶ peer
-      │  127.0.0.1:PIPE             │
-  PeerPipe (one UDP socket per peer)┤
-      │                             └── outer UDP socket ──▶ peer (direct)
-  MagicSocket
+  your application
+        │
+  Virsimo.Iroh.{Blobs, Gossip}      protocols, in C#
+        │
+  Virsimo.Iroh.Net                  Endpoint, Connection, IrohStream, Router — in C#
+        │  C ABI (P/Invoke)
+  iroh_quic_ffi                     a thin Rust crate
+        │
+  iroh                              QUIC, TLS, paths, relay client
 ```
 
-Dialling a peer through the shim means pointing QUIC at `127.0.0.1:<pipe port>`. Datagrams QUIC
-sends there are forwarded over whichever path is currently best; packets arriving from the peer are
-injected back from the same port. Because QUIC only ever talks to one stable loopback address,
-**upgrading a live connection from relay to direct needs no connection migration** — the switch is
-invisible above the shim. This is the one place the design is simpler than iroh's.
+The line is drawn at the connection. Below it is the transport, and it is iroh's own; above it is
+everything an application actually touches, and that is managed code.
 
-The costs, all real:
+## Why the transport is native
 
-- one extra loopback hop (~0.1 ms) and one socket plus one receive loop per peer;
-- no GSO or GRO;
-- large-MTU discovery over loopback is possible in principle and is not currently constrained.
+iroh does not run on stock QUIC. It runs on [`noq`](https://crates.io/crates/noq), n0's QUIC
+implementation, and negotiates two extensions: **multipath**, which lets a connection move between
+paths without migrating, and **QUIC address discovery**, which is how an endpoint learns the address
+a peer sees it at. It authenticates with TLS **raw public keys** (RFC 7250) carrying an Ed25519 key,
+where the peer's identity *is* the key it presents.
 
-Direct dials to a known address bypass the shim entirely and talk to the peer's QUIC listener, which
-is both simpler and faster; the shim is used for relayed peers and for paths that get upgraded.
+`System.Net.Quic` offers no way to express any of that, and on Windows it runs on Schannel, which
+rejects Ed25519 certificates outright. Matching iroh in managed code would mean writing QUIC, TLS
+1.3, path selection and a relay client from scratch — that is, reimplementing iroh in C# in order to
+avoid depending on iroh.
 
-## Hole-punching
+So the transport is the real thing, and the value of this project sits above it: idiomatic .NET
+APIs, the protocols, the tickets, and a relay server that runs on Kestrel.
 
-> This is the one layer with no upstream counterpart left. iroh 1.0 removed its disco protocol and
-> moved path discovery and validation into QUIC itself, so this does not need translating to
-> interoperate — it needs deleting, once the native transport can take over.
+## The ABI
 
-Disco messages share the outer UDP socket with QUIC traffic and are distinguished by a magic
-prefix. Every message is signed by its sender: the contents are transport addresses an on-path
-observer can see anyway, but nobody gets to forge a peer into believing an address works.
+`native/iroh-quic-ffi` exposes about twenty functions. Three rules hold across all of them.
 
-1. Two endpoints meet over a relay.
-2. Each sends `CallMeMaybe` over the relay, listing its candidate addresses (local interfaces plus
-   the address the relay observed, which is the one that survives NAT).
-3. Each probes the other's candidates with signed `Ping`s, staggered rather than fired in a burst.
-4. The first candidate that answers with a matching `Pong` becomes the direct path, and the peer's
-   pipe switches to it.
-5. The path is pinged periodically. Silence for `DeadPathTimeout` demotes it back to the relay and
-   restarts hole-punching — which is what makes a CGNAT rebind cost seconds rather than a minute.
+**Anything that can block takes a callback.** The caller passes a function pointer and an opaque
+pointer, and exactly one completion fires exactly once. On the managed side that opaque pointer is a
+`GCHandle` to a `NativeOperation`, which owns the `TaskCompletionSource` the caller is awaiting —
+which is how an `async` C# method ends up driven by a tokio task. A completion must fire even for
+arguments the native side rejects immediately, or the handle leaks and the task never finishes.
+
+**Handles are reference counted.** The managed side holds one reference per handle and returns it by
+calling the matching free function; operations in flight hold their own. Freeing a handle while a
+read is outstanding is therefore safe. On the managed side each is a `SafeHandle`, so a finalizer
+cannot race a call already inside the boundary.
+
+**Addresses cross as postcard bytes.** `iroh_endpoint_addr` hands back a serialized `EndpointAddr`
+and `iroh_endpoint_connect` takes one. Since that is the same encoding tickets use, and the managed
+side already has to read it, there is exactly one description of where a peer is rather than two
+that can disagree.
+
+Buffers for reads and writes are pinned by the caller for the lifetime of the operation, not the
+lifetime of the call. There is no way to cancel one operation, so a cancelled read tears down the
+stream it belongs to — which is what `CancellationToken` support amounts to here.
+
+## Identity
+
+An endpoint's identity is an Ed25519 public key, and it is what the TLS handshake proves. There is
+no certificate chain, no name and no CA: the "certificate" a peer presents is its public key in
+SubjectPublicKeyInfo form.
+
+What binds a key to the identity a client asked for is the **server name**. A client puts the
+identity it means to reach into the SNI, as `<dnssec-base32>.iroh.invalid`, and the verifier checks
+that the key the server proved possession of is that identity. `EndpointName` is the managed side of
+that encoding, and it is checked against iroh's own snapshot. Both sides present a key, so every
+connection is mutually authenticated.
 
 ## Layout
 
 | Project | Responsibility |
 | --- | --- |
-| `Iroh.Base` | Identities, addresses, tickets, signature scheme, binary coding, exceptions, `TimeoutScope` |
-| `Iroh.Relay` | Relay protocol, client, and an ASP.NET Core server |
-| `Iroh.Net` | Endpoint, connection, ALPN routing, TLS binding, MagicSocket, disco, discovery |
-| `Iroh.Blobs` | BLAKE3, verified streaming, stores, the blobs protocol |
-| `Iroh.Gossip` | HyParView + Plumtree state machine, and the networking around it |
-
-`Iroh.Net` depends on `Iroh.Relay`, mirroring how `iroh` depends on `iroh-relay`.
+| `Virsimo.Iroh.Base` | Identities, addresses, tickets, postcard and base32 coding, exceptions |
+| `Virsimo.Iroh.Net` | Endpoint, connection, streams, ALPN routing, the native bindings |
+| `Virsimo.Iroh.Relay` | Relay protocol, client, and an ASP.NET Core server |
+| `Virsimo.Iroh.Blobs` | BLAKE3, verified streaming, stores, the blobs protocol |
+| `Virsimo.Iroh.Gossip` | HyParView + Plumtree state machine, and the networking around it |
+| `Virsimo.Iroh` | The package: no code, just the five libraries and the native library |
 
 ## Rules the code follows
 
 These come from the [upstream issue ledger](upstream-issues.md), where each one is traceable to a
-bug that a mature implementation had to fix later:
+bug a mature implementation had to fix later:
 
 - every queue is bounded, with an explicit choice about what gets dropped;
-- every cache has a TTL;
 - every network call takes a `CancellationToken` and a timeout, so nothing can hang;
-- binding never waits on discovery, DNS or probing;
-- one address filter applies to every candidate source, and explicitly configured addresses bypass
-  it rather than being silently dropped;
-- local, link-local and loopback addresses are connection candidates, not noise;
+- binding never waits on a relay or on address lookup;
+- a dial with nowhere to look up the peer fails immediately instead of hanging;
 - time comes from an injected `TimeProvider`;
-- errors are typed, and platform exceptions are wrapped rather than leaked.
+- errors are typed, and native failures are translated rather than leaked.

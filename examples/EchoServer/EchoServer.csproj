@@ -8,7 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Iroh.Net\Iroh.Net.csproj" />
+    <ProjectReference Include="..\..\src\Virsimo.Iroh.Net\Virsimo.Iroh.Net.csproj" />
   </ItemGroup>
 
 </Project>

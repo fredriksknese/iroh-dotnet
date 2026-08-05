@@ -1,6 +1,6 @@
 using System.Text;
-using Iroh.Base;
-using Iroh.Net;
+using Virsimo.Iroh.Base;
+using Virsimo.Iroh.Net;
 
 const string Alpn = "iroh-dotnet/echo/0";
 
@@ -25,7 +25,7 @@ Console.WriteLine($"dialling {ticket!.Address.EndpointId.ToShortString()}...");
 
 await using var connection = await endpoint.ConnectAsync(ticket.Address, Alpn);
 
-Console.WriteLine($"connected to {connection.RemoteAddress} ({connection.CipherSuite})");
+Console.WriteLine($"connected to {connection.RemoteEndpointId.ToShortString()} over {connection.Alpn}");
 
 await using var stream = await connection.OpenBidirectionalStreamAsync();
 await stream.WriteAsync(Encoding.UTF8.GetBytes(message));

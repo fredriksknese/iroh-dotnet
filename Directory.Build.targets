@@ -1,0 +1,17 @@
+<Project>
+
+  <!--
+    Whether a project is packable depends on a flag the project sets for itself, so it cannot live
+    in Directory.Build.props: that is imported before the project body, where the flag is still
+    empty and the condition would silently fail. Pack runs late enough for this file to be in time.
+  -->
+
+  <!--
+    Only the packaging project produces a package. The libraries ship inside it as assemblies, so
+    packing them separately would publish five packages nobody asked for.
+  -->
+  <PropertyGroup Condition="'$(IsPackagingProject)' != 'true'">
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>

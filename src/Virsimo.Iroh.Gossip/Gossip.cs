@@ -1,0 +1,530 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Virsimo.Iroh.Base;
+using Virsimo.Iroh.Gossip.Proto;
+using Virsimo.Iroh.Net;
+using Virsimo.Iroh.Net.Protocol;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Virsimo.Iroh.Gossip;
+
+/// <summary>Something that happened on a subscribed topic.</summary>
+public abstract record GossipEvent
+{
+    /// <summary>A message reached us.</summary>
+    public sealed record Received(EndpointId From, ReadOnlyMemory<byte> Payload) : GossipEvent;
+
+    /// <summary>A peer joined our neighbourhood on this topic.</summary>
+    public sealed record NeighborUp(EndpointId Peer) : GossipEvent;
+
+    /// <summary>A peer left our neighbourhood on this topic.</summary>
+    public sealed record NeighborDown(EndpointId Peer) : GossipEvent;
+}
+
+/// <summary>Tuning for <see cref="Gossip"/>.</summary>
+public sealed class GossipOptions
+{
+    /// <summary>Membership and broadcast parameters.</summary>
+    public GossipConfig Config { get; set; } = new();
+
+    /// <summary>How often peers exchange samples of who they know.</summary>
+    public TimeSpan ShuffleInterval { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How often a node with no neighbours retries its bootstrap peers.
+    /// </summary>
+    public TimeSpan RejoinInterval { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>How many events may queue per topic before the oldest are dropped.</summary>
+    public int EventQueueCapacity { get; set; } = 256;
+
+    /// <summary>The clock, injectable for tests.</summary>
+    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>Where the protocol logs.</summary>
+    public ILoggerFactory LoggerFactory { get; set; } = NullLoggerFactory.Instance;
+}
+
+/// <summary>
+/// Publish-subscribe over iroh connections: peers on a topic form a self-healing overlay and
+/// broadcast along an epidemic spanning tree.
+/// </summary>
+/// <remarks>
+/// The protocol logic lives in <see cref="GossipState"/>, which knows nothing about sockets. This
+/// class is the part that owns connections, frames messages and turns protocol actions into I/O.
+/// </remarks>
+public sealed class Gossip : IProtocolHandler, IAsyncDisposable
+{
+    /// <summary>The ALPN this protocol negotiates.</summary>
+    public const string Alpn = "irohnet/gossip/0";
+
+    private const int MaxFrameSize = 1 << 20;
+
+    private readonly Endpoint _endpoint;
+    private readonly GossipOptions _options;
+    private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<TopicId, TopicState> _topics = new();
+    private readonly ConcurrentDictionary<EndpointId, PeerLink> _links = new();
+    private readonly ConcurrentDictionary<EndpointId, EndpointAddr> _addresses = new();
+    private readonly ConcurrentDictionary<EndpointId, bool> _unreachable = new();
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Task _maintenance;
+    private int _disposed;
+
+    /// <summary>Creates a gossip protocol bound to <paramref name="endpoint"/>.</summary>
+    public Gossip(Endpoint endpoint, GossipOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        _endpoint = endpoint;
+        _options = options ?? new GossipOptions();
+        _logger = _options.LoggerFactory.CreateLogger<Gossip>();
+        _maintenance = Task.Run(() => MaintainAsync(_shutdown.Token));
+    }
+
+    /// <summary>Joins a topic.</summary>
+    /// <param name="topic">The topic to join.</param>
+    /// <param name="bootstrap">
+    /// Peers already on the topic. With none, this node forms a swarm of one until somebody joins
+    /// through it.
+    /// </param>
+    public GossipTopic Subscribe(TopicId topic, IEnumerable<EndpointAddr>? bootstrap = null)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        var state = _topics.GetOrAdd(
+            topic,
+            key => new TopicState(key, new GossipState(_endpoint.EndpointId, _options.Config), _options));
+
+        var peers = new List<EndpointId>();
+        foreach (var address in bootstrap ?? [])
+        {
+            _addresses[address.EndpointId] = address;
+            peers.Add(address.EndpointId);
+        }
+
+        if (peers.Count > 0)
+        {
+            state.SetBootstrap(peers);
+            ApplyAsync(state, state.Protocol.Join(peers), _shutdown.Token).Forget(_logger);
+        }
+
+        return new GossipTopic(this, state);
+    }
+
+    /// <inheritdoc/>
+    public async Task AcceptAsync(Connection connection, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        var stream = await connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
+        var link = new PeerLink(connection.RemoteEndpointId, connection, stream, ownsConnection: false);
+
+        await RunLinkAsync(link, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task BroadcastAsync(TopicState topic, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var actions = topic.Protocol.Broadcast(payload);
+        await ApplyAsync(topic, actions, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ApplyAsync(
+        TopicState topic,
+        IReadOnlyList<GossipAction> actions,
+        CancellationToken cancellationToken)
+    {
+        foreach (var action in actions)
+        {
+            switch (action)
+            {
+                case GossipAction.Send send:
+                    await SendAsync(topic, send.To, send.Message, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case GossipAction.Deliver deliver:
+                    topic.Publish(new GossipEvent.Received(deliver.From, deliver.Payload));
+                    break;
+
+                case GossipAction.NeighborUp up:
+                    topic.Publish(new GossipEvent.NeighborUp(up.Peer));
+                    break;
+
+                case GossipAction.NeighborDown down:
+                    topic.Publish(new GossipEvent.NeighborDown(down.Peer));
+                    break;
+
+                case GossipAction.Disconnect disconnect:
+                    await DropLinkAsync(disconnect.From).ConfigureAwait(false);
+                    break;
+
+                default:
+                    break;
+            }
+        }
+    }
+
+    private async Task SendAsync(
+        TopicState topic,
+        EndpointId peer,
+        GossipMessage message,
+        CancellationToken cancellationToken)
+    {
+        // A peer learned through ForwardJoin or a shuffle is only an identity: reaching it needs
+        // discovery or a relay, and with neither it is simply unreachable. Remembering that is
+        // what stops the failure path from re-entering itself — the protocol reacts to a lost
+        // peer by trying another one, which used to send us straight back here.
+        if (_unreachable.ContainsKey(peer) && !_links.ContainsKey(peer))
+        {
+            return;
+        }
+
+        try
+        {
+            var link = await GetOrCreateLinkAsync(peer, cancellationToken).ConfigureAwait(false);
+            await link.SendAsync(topic.Topic, message, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Sending a gossip message to {Peer} failed.", peer);
+
+            if (_unreachable.TryAdd(peer, true))
+            {
+                await HandlePeerLostAsync(peer).ConfigureAwait(false);
+            }
+            else
+            {
+                await DropLinkAsync(peer).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task<PeerLink> GetOrCreateLinkAsync(EndpointId peer, CancellationToken cancellationToken)
+    {
+        if (_links.TryGetValue(peer, out var existing))
+        {
+            return existing;
+        }
+
+        var address = _addresses.TryGetValue(peer, out var known) ? known : new EndpointAddr(peer);
+        var connection = await _endpoint.ConnectAsync(address, Alpn, cancellationToken).ConfigureAwait(false);
+        var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken).ConfigureAwait(false);
+
+        var link = new PeerLink(peer, connection, stream, ownsConnection: true);
+
+        if (!_links.TryAdd(peer, link))
+        {
+            await link.DisposeAsync().ConfigureAwait(false);
+            return _links[peer];
+        }
+
+        // Keep reading from a link we dialled, so messages coming back arrive too.
+        RunLinkAsync(link, _shutdown.Token).Forget(_logger);
+        return link;
+    }
+
+    private async Task RunLinkAsync(PeerLink link, CancellationToken cancellationToken)
+    {
+        _links[link.Peer] = link;
+        _unreachable.TryRemove(link.Peer, out _);
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var frame = await link.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    return;
+                }
+
+                var (topicId, message) = frame.Value;
+
+                if (!_topics.TryGetValue(topicId, out var topic))
+                {
+                    // A topic we are not subscribed to: ignore rather than fail the link, since
+                    // one connection carries every topic shared with this peer.
+                    continue;
+                }
+
+                var actions = topic.Protocol.Handle(link.Peer, message);
+                await ApplyAsync(topic, actions, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "The gossip link with {Peer} ended.", link.Peer);
+        }
+        finally
+        {
+            await HandlePeerLostAsync(link.Peer).ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandlePeerLostAsync(EndpointId peer)
+    {
+        await DropLinkAsync(peer).ConfigureAwait(false);
+
+        foreach (var topic in _topics.Values)
+        {
+            var actions = topic.Protocol.PeerDisconnected(peer);
+            await ApplyAsync(topic, actions, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private async Task DropLinkAsync(EndpointId peer)
+    {
+        if (_links.TryRemove(peer, out var link))
+        {
+            await link.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task MaintainAsync(CancellationToken cancellationToken)
+    {
+        var sinceShuffle = TimeSpan.Zero;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(_options.RejoinInterval, _options.TimeProvider, cancellationToken)
+                    .ConfigureAwait(false);
+
+                sinceShuffle += _options.RejoinInterval;
+
+                foreach (var topic in _topics.Values)
+                {
+                    // A bootstrap join that failed — a dial that timed out under load, a peer that
+                    // was not up yet — used to leave this node alone on the topic forever, because
+                    // nothing ever tried again.
+                    if (topic.Protocol.ActiveView.Count == 0 && topic.Bootstrap.Count > 0)
+                    {
+                        foreach (var peer in topic.Bootstrap)
+                        {
+                            _unreachable.TryRemove(peer, out _);
+                        }
+
+                        await ApplyAsync(topic, topic.Protocol.Join(topic.Bootstrap), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (sinceShuffle >= _options.ShuffleInterval)
+                    {
+                        await ApplyAsync(topic, topic.Protocol.Shuffle(), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (sinceShuffle >= _options.ShuffleInterval)
+                {
+                    sinceShuffle = TimeSpan.Zero;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _shutdown.CancelAsync().ConfigureAwait(false);
+
+        try
+        {
+            await _maintenance.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Gossip maintenance ended with an error.");
+        }
+
+        foreach (var link in _links.Values)
+        {
+            await link.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _links.Clear();
+
+        foreach (var topic in _topics.Values)
+        {
+            topic.Complete();
+        }
+
+        _topics.Clear();
+        _shutdown.Dispose();
+    }
+
+    /// <inheritdoc/>
+    ValueTask IProtocolHandler.ShutdownAsync() => DisposeAsync();
+
+    /// <summary>One subscribed topic.</summary>
+    internal sealed class TopicState(TopicId topic, GossipState protocol, GossipOptions options)
+    {
+        private readonly Channel<GossipEvent> _events = Channel.CreateBounded<GossipEvent>(
+            new BoundedChannelOptions(options.EventQueueCapacity)
+            {
+                // An application that stops reading must not be able to grow this without bound.
+                FullMode = BoundedChannelFullMode.DropOldest,
+            });
+
+        public TopicId Topic { get; } = topic;
+
+        public GossipState Protocol { get; } = protocol;
+
+        /// <summary>Peers to fall back on when this node has no neighbours.</summary>
+        public IReadOnlyList<EndpointId> Bootstrap { get; private set; } = [];
+
+        public void SetBootstrap(IReadOnlyList<EndpointId> peers) => Bootstrap = peers;
+
+        public ChannelReader<GossipEvent> Events => _events.Reader;
+
+        public void Publish(GossipEvent gossipEvent) => _events.Writer.TryWrite(gossipEvent);
+
+        public void Complete() => _events.Writer.TryComplete();
+    }
+
+    /// <summary>One connection to a gossip peer, carrying every shared topic.</summary>
+    private sealed class PeerLink(EndpointId peer, Connection connection, IrohStream stream, bool ownsConnection)
+        : IAsyncDisposable
+    {
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private int _disposed;
+
+        public EndpointId Peer { get; } = peer;
+
+        public async Task SendAsync(TopicId topic, GossipMessage message, CancellationToken cancellationToken)
+        {
+            var body = message.Encode();
+            var frame = new byte[4 + 32 + body.Length];
+
+            BinaryPrimitives.WriteInt32BigEndian(frame, 32 + body.Length);
+            topic.Value.Span.CopyTo(frame.AsSpan(4));
+            body.CopyTo(frame.AsSpan(36));
+
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        public async Task<(TopicId Topic, GossipMessage Message)?> ReceiveAsync(CancellationToken cancellationToken)
+        {
+            var header = new byte[4];
+            var read = await ReadAtLeastAsync(header, cancellationToken).ConfigureAwait(false);
+            if (!read)
+            {
+                return null;
+            }
+
+            var length = BinaryPrimitives.ReadInt32BigEndian(header);
+            if (length is < 32 or > MaxFrameSize)
+            {
+                throw new IrohProtocolException($"Gossip frame length {length} is out of range.");
+            }
+
+            var body = new byte[length];
+            if (!await ReadAtLeastAsync(body, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            var topic = new TopicId(new Hash32(body.AsSpan(0, 32)));
+            return (topic, GossipMessage.Decode(body.AsSpan(32)));
+        }
+
+        private async Task<bool> ReadAtLeastAsync(Memory<byte> destination, CancellationToken cancellationToken)
+        {
+            var read = 0;
+            while (read < destination.Length)
+            {
+                var got = await stream.ReadAsync(destination[read..], cancellationToken).ConfigureAwait(false);
+                if (got == 0)
+                {
+                    return false;
+                }
+
+                read += got;
+            }
+
+            return true;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            await stream.DisposeAsync().ConfigureAwait(false);
+
+            if (ownsConnection)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _writeLock.Dispose();
+        }
+    }
+}
+
+/// <summary>A subscription to one topic.</summary>
+public sealed class GossipTopic
+{
+    private readonly Gossip _gossip;
+    private readonly Gossip.TopicState _state;
+
+    internal GossipTopic(Gossip gossip, Gossip.TopicState state)
+    {
+        _gossip = gossip;
+        _state = state;
+    }
+
+    /// <summary>The topic.</summary>
+    public TopicId Topic => _state.Topic;
+
+    /// <summary>Peers this node exchanges messages with directly on this topic.</summary>
+    public IReadOnlyCollection<EndpointId> Neighbors => _state.Protocol.ActiveView;
+
+    /// <summary>Broadcasts a payload to everyone on the topic.</summary>
+    public Task BroadcastAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default) =>
+        _gossip.BroadcastAsync(_state, payload, cancellationToken);
+
+    /// <summary>Events on this topic, in order.</summary>
+    public IAsyncEnumerable<GossipEvent> ReadAllAsync(CancellationToken cancellationToken = default) =>
+        _state.Events.ReadAllAsync(cancellationToken);
+}
+
+internal static class TaskExtensions
+{
+    /// <summary>
+    /// Runs a task in the background, logging rather than losing any exception. Used where the
+    /// protocol drives I/O that the caller does not wait on.
+    /// </summary>
+    public static void Forget(this Task task, ILogger logger)
+    {
+        _ = task.ContinueWith(
+            static (completed, state) => ((ILogger)state!).LogDebug(
+                completed.Exception,
+                "A background gossip task faulted."),
+            logger,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+}

@@ -2,13 +2,18 @@
 name = "iroh-quic-ffi"
 version = "0.1.0"
 edition = "2024"
+publish = false
+
+[lib]
+name = "iroh_quic_ffi"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
-# n0's QUIC implementation, not upstream quinn: iroh negotiates the multipath and QUIC address
-# discovery extensions, and talking to a Rust iroh endpoint means speaking them too.
-noq = { version = "1.1.1", default-features = false, features = ["runtime-tokio", "rustls-ring", "rustls-log"] }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "log"] }
-rustls-pki-types = "1.15.1"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "time"] }
+# The transport is iroh's own. Reaching a Rust iroh endpoint means speaking the QUIC extensions it
+# negotiates, running its relay client, and doing its path discovery; reimplementing that on top of
+# `noq` would be rewriting iroh in Rust to avoid depending on iroh.
+iroh = "1.0.3"
+postcard = { version = "1.1.3", features = ["use-std"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }

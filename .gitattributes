@@ -1,0 +1,19 @@
+* text=auto
+
+*.cs text diff=csharp
+*.csproj text
+*.slnx text
+*.props text
+*.targets text
+*.rs text
+*.toml text
+*.json text
+*.md text
+*.yml text
+*.txt text
+*.editorconfig text
+
+*.png binary
+*.jpg binary
+*.nupkg binary
+*.snupkg binary

@@ -1,0 +1,74 @@
+<Project>
+
+  <!--
+    Gets the native transport next to the assembly that P/Invokes it.
+
+    Two ways in, and they do not fight: a package build takes prebuilt libraries out of
+    `artifacts/runtimes`, where the release workflow collects one per platform. A local build has
+    no such thing, so it runs cargo and copies what comes out. `BuildNativeTransport` is what turns
+    the second off, for CI legs that only want the managed side.
+  -->
+
+  <PropertyGroup>
+    <NativeTransportName>iroh_quic_ffi</NativeTransportName>
+    <NativeTransportDirectory>$(MSBuildThisFileDirectory)..\native\iroh-quic-ffi</NativeTransportDirectory>
+    <NativeTransportArtifacts>$(MSBuildThisFileDirectory)..\artifacts\runtimes</NativeTransportArtifacts>
+
+    <!-- Debug builds of a QUIC stack are slow enough to matter, so the native half is always release. -->
+    <NativeTransportProfile>release</NativeTransportProfile>
+
+    <BuildNativeTransport Condition="'$(BuildNativeTransport)' == ''">true</BuildNativeTransport>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <NativeTransportFile>$(NativeTransportName).dll</NativeTransportFile>
+    <NativeTransportRid>win-x64</NativeTransportRid>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <NativeTransportFile>lib$(NativeTransportName).so</NativeTransportFile>
+    <NativeTransportRid>linux-x64</NativeTransportRid>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <NativeTransportFile>lib$(NativeTransportName).dylib</NativeTransportFile>
+    <NativeTransportRid Condition="'$(NETCoreSdkPortableRuntimeIdentifier)' != ''">$(NETCoreSdkPortableRuntimeIdentifier)</NativeTransportRid>
+    <NativeTransportRid Condition="'$(NativeTransportRid)' == ''">osx-arm64</NativeTransportRid>
+  </PropertyGroup>
+
+  <Target Name="BuildNativeTransport"
+          BeforeTargets="ResolveAssemblyReferences"
+          Condition="'$(BuildNativeTransport)' == 'true' AND !Exists('$(NativeTransportArtifacts)')">
+    <Message Importance="high" Text="Building the native transport ($(NativeTransportProfile))..." />
+    <Exec Command="cargo build --$(NativeTransportProfile)"
+          WorkingDirectory="$(NativeTransportDirectory)" />
+  </Target>
+
+  <!-- Locally built: one platform, straight into the output directory. -->
+  <ItemGroup Condition="'$(BuildNativeTransport)' == 'true' AND !Exists('$(NativeTransportArtifacts)')">
+    <None Include="$(NativeTransportDirectory)\target\$(NativeTransportProfile)\$(NativeTransportFile)"
+          Condition="'$(NativeTransportFile)' != ''"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false"
+          Pack="true"
+          PackagePath="runtimes\$(NativeTransportRid)\native" />
+  </ItemGroup>
+
+  <!--
+    Collected from a release build: every platform, packed under its own runtime identifier so
+    NuGet hands each consumer the one that matches.
+  -->
+  <ItemGroup Condition="Exists('$(NativeTransportArtifacts)')">
+    <NativeTransportArtifact Include="$(NativeTransportArtifacts)\**\*" />
+    <None Include="@(NativeTransportArtifact)"
+          Visible="false"
+          Pack="true"
+          PackagePath="runtimes\%(RecursiveDir)" />
+    <None Include="@(NativeTransportArtifact)"
+          Condition="$([System.String]::Copy('%(RecursiveDir)').StartsWith('$(NativeTransportRid)'))"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false"
+          Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

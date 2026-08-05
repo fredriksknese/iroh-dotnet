@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsLibraryProject>true</IsLibraryProject>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RootNamespace>Virsimo.Iroh.Relay</RootNamespace>
+    <Description>Relay client and server: forwards packets between endpoints that cannot reach each other directly.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Virsimo.Iroh.Base\Virsimo.Iroh.Base.csproj" />
+  </ItemGroup>
+
+  <!-- The relay server runs on Kestrel; the framework reference also supplies logging. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+</Project>
