@@ -4,10 +4,17 @@ namespace Iroh.Base;
 /// The URL of a relay server.
 /// </summary>
 /// <remarks>
-/// Construction normalizes the host by stripping a trailing dot. A fully-qualified name such as
-/// <c>use1-1.relay.example.com.</c> is legal DNS and resolves fine, but Windows certificate
-/// verification rejects the resulting name mismatch — the bug upstream hit in
-/// n0-computer/iroh#4448. Normalizing once, here, keeps every consumer out of that trap.
+/// <para>
+/// The url is kept exactly as given, because it goes on the wire verbatim inside addresses and
+/// tickets: iroh serializes a <c>RelayUrl</c> as its text, so trimming anything here would produce
+/// bytes that no longer match the ticket a Rust endpoint issued for the same relay.
+/// </para>
+/// <para>
+/// A fully-qualified name such as <c>use1-1.relay.example.com.</c> is legal DNS and resolves fine,
+/// but Windows certificate verification rejects the resulting name mismatch — the bug upstream hit
+/// in n0-computer/iroh#4448. <see cref="TlsHost"/> is the trailing-dot-free host to hand to a TLS
+/// stack, which keeps every consumer out of that trap without touching the encoded form.
+/// </para>
 /// </remarks>
 public sealed class RelayUrl : IEquatable<RelayUrl>
 {
@@ -26,7 +33,7 @@ public sealed class RelayUrl : IEquatable<RelayUrl>
             throw new ArgumentException($"A relay url must be http or https, got '{uri.Scheme}'.", nameof(uri));
         }
 
-        Uri = Normalize(uri);
+        Uri = uri;
     }
 
     /// <summary>Creates a relay URL from its text form.</summary>
@@ -38,8 +45,11 @@ public sealed class RelayUrl : IEquatable<RelayUrl>
     /// <summary>The normalized URI.</summary>
     public Uri Uri { get; }
 
-    /// <summary>The relay host, with any trailing dot removed.</summary>
+    /// <summary>The relay host, exactly as it appears in the url.</summary>
     public string Host => Uri.Host;
+
+    /// <summary>The host to present to a TLS stack, with any trailing dot removed.</summary>
+    public string TlsHost => Uri.Host.TrimEnd('.');
 
     /// <summary>Whether the relay is contacted over TLS.</summary>
     public bool IsSecure => Uri.Scheme == Uri.UriSchemeHttps;
@@ -60,18 +70,6 @@ public sealed class RelayUrl : IEquatable<RelayUrl>
 
         relayUrl = new RelayUrl(uri);
         return true;
-    }
-
-    private static Uri Normalize(Uri uri)
-    {
-        var host = uri.Host;
-        if (!host.EndsWith('.'))
-        {
-            return uri;
-        }
-
-        var builder = new UriBuilder(uri) { Host = host.TrimEnd('.') };
-        return builder.Uri;
     }
 
     /// <inheritdoc/>

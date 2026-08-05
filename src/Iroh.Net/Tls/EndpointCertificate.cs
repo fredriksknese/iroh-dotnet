@@ -73,7 +73,7 @@ public static class EndpointCertificate
             critical: false));
 
         var subjectAlternativeName = new SubjectAlternativeNameBuilder();
-        subjectAlternativeName.AddDnsName(subject);
+        subjectAlternativeName.AddDnsName(EndpointName.Encode(secretKey.PublicKey));
         request.CertificateExtensions.Add(subjectAlternativeName.Build());
 
         var spki = ecdsa.ExportSubjectPublicKeyInfo();

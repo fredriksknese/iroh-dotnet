@@ -93,9 +93,13 @@ public static class RelayProtocol
     {
         ArgumentNullException.ThrowIfNull(relayUrl);
 
+        // The trailing dot of a fully-qualified name is dropped here rather than at construction:
+        // the url has to keep it to encode the way iroh encodes it, but Windows certificate
+        // verification rejects the name mismatch it causes (n0-computer/iroh#4448).
         var builder = new UriBuilder(relayUrl.Uri)
         {
             Scheme = relayUrl.IsSecure ? "wss" : "ws",
+            Host = relayUrl.TlsHost,
             Path = RelayPath,
         };
 

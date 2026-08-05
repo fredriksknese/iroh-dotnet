@@ -8,9 +8,15 @@ namespace Iroh.Base;
 /// The public key that globally identifies an endpoint — iroh's "networking by public key".
 /// </summary>
 /// <remarks>
+/// <para>
 /// An <see cref="EndpointId"/> is both the address you dial and the identity you authenticate:
 /// a connection is only established if the peer proves possession of the matching private key.
-/// It renders as z-base-32, the same as upstream iroh.
+/// </para>
+/// <para>
+/// It renders as 64 characters of lowercase hex, which is what iroh's <c>Display</c> produces.
+/// Parsing also accepts the 52-character base32 form iroh's <c>FromStr</c> allows, and
+/// <see cref="ToZ32"/> produces the z-base-32 form reserved for pkarr domain names.
+/// </para>
 /// </remarks>
 [StructLayout(LayoutKind.Sequential)]
 public readonly struct EndpointId : IEquatable<EndpointId>, ISpanFormattable
@@ -18,8 +24,11 @@ public readonly struct EndpointId : IEquatable<EndpointId>, ISpanFormattable
     /// <summary>Length in bytes of an endpoint identity.</summary>
     public const int Size = 32;
 
-    /// <summary>Length in characters of the z-base-32 rendering of an endpoint identity.</summary>
-    public const int StringLength = 52;
+    /// <summary>Length in characters of the hex rendering of an endpoint identity.</summary>
+    public const int StringLength = Size * 2;
+
+    /// <summary>Length in characters of the base32 rendering of an endpoint identity.</summary>
+    public const int Base32StringLength = 52;
 
     private readonly Bytes32 _value;
 
@@ -43,16 +52,32 @@ public readonly struct EndpointId : IEquatable<EndpointId>, ISpanFormattable
     /// <summary>Copies the identity into a new array.</summary>
     public byte[] ToArray() => Span.ToArray();
 
-    /// <summary>Parses a z-base-32 endpoint identity.</summary>
+    /// <summary>Parses an endpoint identity from its hex or base32 form.</summary>
     /// <exception cref="FormatException">The text is not a valid endpoint identity.</exception>
     public static EndpointId Parse(ReadOnlySpan<char> text) =>
         TryParse(text, out var id) ? id : throw new FormatException($"'{text}' is not a valid endpoint id.");
 
-    /// <summary>Parses a z-base-32 endpoint identity, returning false instead of throwing.</summary>
+    /// <summary>Parses an endpoint identity, returning false instead of throwing.</summary>
+    /// <remarks>
+    /// 64 characters are read as hex and anything else as base32, the same split iroh's
+    /// <c>FromStr</c> makes.
+    /// </remarks>
     public static bool TryParse(ReadOnlySpan<char> text, out EndpointId endpointId)
     {
         endpointId = default;
-        if (text.Length != StringLength || !ZBase32.TryDecode(text, out var decoded) || decoded.Length != Size)
+
+        byte[] decoded;
+        if (text.Length == StringLength)
+        {
+            var bytes = new byte[Size];
+            if (!Hex.TryDecode(text, bytes))
+            {
+                return false;
+            }
+
+            decoded = bytes;
+        }
+        else if (!Base32.TryDecode(text, out decoded) || decoded.Length != Size)
         {
             return false;
         }
@@ -62,12 +87,20 @@ public readonly struct EndpointId : IEquatable<EndpointId>, ISpanFormattable
     }
 
     /// <inheritdoc/>
-    public override string ToString() => ZBase32.Encode(Span);
+    public override string ToString() => Convert.ToHexStringLower(Span);
+
+    /// <summary>The base32 form, which iroh accepts anywhere it accepts an endpoint id.</summary>
+    public string ToBase32String() => Base32.EncodeLower(Span);
 
     /// <summary>
-    /// A short prefix of the identity, for logs where the full 52 characters are noise.
+    /// The z-base-32 form, which iroh uses for pkarr domain names and nowhere else.
     /// </summary>
-    public string ToShortString() => ToString()[..8];
+    public string ToZ32String() => ZBase32.Encode(Span);
+
+    /// <summary>
+    /// A short prefix of the identity, for logs where the full 64 characters are noise.
+    /// </summary>
+    public string ToShortString() => ToString()[..10];
 
     string IFormattable.ToString(string? format, IFormatProvider? formatProvider) => ToString();
 

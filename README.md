@@ -4,9 +4,10 @@ Networking by public key, in C#. A .NET implementation of [iroh](https://github.
 dial a peer by its public key, get a direct QUIC connection when the network allows it, and fall
 back to a relay when it does not.
 
-> **Independent port.** This project is not affiliated with [n0](https://n0.computer) and is **not
-> wire-compatible with Rust iroh** — see [Why not wire-compatible](#why-not-wire-compatible).
-> iroh-dotnet endpoints talk to other iroh-dotnet endpoints.
+> **Independent port,** not affiliated with [n0](https://n0.computer). Wire compatibility with
+> Rust iroh is the goal and is **partly done**: identities, addresses and tickets are byte-compatible
+> today, the transport is not, so iroh-dotnet endpoints still only talk to other iroh-dotnet
+> endpoints. [`docs/wire-compatibility.md`](docs/wire-compatibility.md) tracks it layer by layer.
 
 ## Quickstart
 
@@ -130,22 +131,34 @@ later phase upgrade a live connection from relay to direct without a migration.
 .NET 10, and QUIC support: Windows 11 / Server 2022 or later, or `libmsquic` on Linux.
 `Endpoint.BindAsync` says so plainly if QUIC is unavailable.
 
-## Why not wire-compatible
+## Wire compatibility
 
-Rust iroh authenticates QUIC with TLS *raw public keys* (RFC 7250) carrying an Ed25519 key.
-.NET's `System.Net.Quic` has no RFC 7250 path, and on Windows it runs on Schannel, which rejects
-Ed25519 certificates outright. Matching iroh on the wire would mean writing QUIC and TLS 1.3 from
-scratch in managed code.
+**Compatible today.** Endpoint identities, addresses and both kinds of ticket are byte-for-byte
+what Rust iroh produces, checked against iroh's own published vectors:
 
-Instead, an iroh-dotnet endpoint presents a self-signed **ECDSA P-256** certificate — a key type
-every platform TLS stack supports — carrying a certificate extension with its endpoint identity
-and an Ed25519 signature over the certificate's own public key. That signature is what makes the
-binding sound: only the holder of the endpoint identity can have chosen that TLS key, so an
-attacker cannot present someone else's identity with a key they control. Both sides do this, so
-every connection is mutually authenticated by public key.
+- an endpoint id renders as 64 characters of lowercase hex, and parses from hex or base32;
+- an address is a sorted set of transport addresses — relay, IP, or a transport this build has
+  never heard of, which is carried through rather than dropped;
+- a ticket is its prefix followed by base32 of a postcard body;
+- an endpoint's TLS server name is its identity under `.iroh.invalid`.
 
-Everything above that layer — identities, addresses, tickets, ALPN routing, relays, hole-punching —
-follows iroh's design.
+So a ticket produced here can be pasted into a Rust iroh tool, and the other way round.
+
+**Not compatible yet: the transport, and everything on top of it.** iroh does not run on stock
+QUIC — it uses [`noq`](https://crates.io/crates/noq), n0's implementation, and negotiates the
+multipath and address-discovery extensions. It also authenticates with TLS *raw public keys*
+(RFC 7250) carrying an Ed25519 key. `System.Net.Quic` can do none of that, and on Windows it runs
+on Schannel, which rejects Ed25519 outright.
+
+That is why the transport is moving to `native/iroh-quic-ffi`, a Rust crate on `noq` whose TLS
+already matches iroh's. Until it is wired up, an endpoint here presents a self-signed **ECDSA
+P-256** certificate carrying its endpoint identity and an Ed25519 signature over the certificate's
+own public key. That signature is what makes the binding sound — only the holder of the endpoint
+identity can have chosen that TLS key — and both sides present one, so every connection is mutually
+authenticated by public key. It is sound, and it is not what iroh speaks.
+
+[`docs/wire-compatibility.md`](docs/wire-compatibility.md) has the layer-by-layer ledger and what
+each remaining piece needs.
 
 ## Design notes
 

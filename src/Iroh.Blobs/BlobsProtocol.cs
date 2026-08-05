@@ -251,21 +251,37 @@ public sealed class BlobNotFoundException : IrohException
     public EndpointId Provider { get; }
 }
 
+/// <summary>How the bytes behind a hash should be interpreted.</summary>
+public enum BlobFormat
+{
+    /// <summary>A blob of bytes with no further structure.</summary>
+    Raw = 0,
+
+    /// <summary>A sequence of hashes naming further blobs.</summary>
+    HashSeq = 1,
+}
+
 /// <summary>
 /// A ticket carrying everything needed to fetch one blob: where the provider is, and what to ask
 /// for.
 /// </summary>
+/// <remarks>
+/// The body keeps iroh's original layout, in which the address is a relay and a set of socket
+/// addresses rather than the transport-address set an <see cref="EndpointTicket"/> carries. That
+/// shape is frozen into the encoding, so a blob ticket cannot advertise a custom transport.
+/// </remarks>
 public sealed class BlobTicket : Ticket
 {
     /// <summary>The prefix used by blob tickets.</summary>
-    public const string TicketPrefix = "blob";
+    public const string TicketKind = "blob";
 
     /// <summary>Creates a ticket.</summary>
-    public BlobTicket(EndpointAddr address, Hash hash)
+    public BlobTicket(EndpointAddr address, Hash hash, BlobFormat format = BlobFormat.Raw)
     {
         ArgumentNullException.ThrowIfNull(address);
         Address = address;
         Hash = hash;
+        Format = format;
     }
 
     /// <summary>Where to fetch the blob from.</summary>
@@ -274,51 +290,84 @@ public sealed class BlobTicket : Ticket
     /// <summary>The blob to fetch.</summary>
     public Hash Hash { get; }
 
-    /// <inheritdoc/>
-    public override string Prefix => TicketPrefix;
+    /// <summary>How to interpret what the hash names.</summary>
+    public BlobFormat Format { get; }
 
     /// <inheritdoc/>
-    protected override void WriteBody(BufferWriter writer)
+    public override string Kind => TicketKind;
+
+    /// <inheritdoc/>
+    public override byte[] EncodeBytes()
     {
-        ArgumentNullException.ThrowIfNull(writer);
-
-        writer.WriteBytes(Hash.Span);
+        var writer = new PostcardWriter(96);
+        writer.WriteVariant(0);
         writer.WriteEndpointId(Address.EndpointId);
-        writer.WriteVarInt((ulong)Address.DirectAddresses.Length);
-        foreach (var direct in Address.DirectAddresses)
+
+        var relayUrl = Address.RelayUrl;
+        if (writer.WriteOption(relayUrl is not null))
         {
-            writer.WriteIPEndPoint(direct);
+            writer.WriteString(relayUrl!.ToString());
         }
 
-        writer.WriteString(Address.RelayUrl?.ToString() ?? string.Empty);
+        // The direct addresses are a `BTreeSet<SocketAddr>` upstream, and `EndpointAddr` already
+        // holds its transport addresses in that order, so filtering preserves it.
+        var direct = Address.DirectAddresses;
+        writer.WriteLength(direct.Length);
+        foreach (var address in direct)
+        {
+            writer.WriteSocketAddress(address);
+        }
+
+        writer.WriteVariant((uint)Format);
+        writer.WriteRawBytes(Hash.Span);
+        return writer.ToArray();
     }
 
     /// <summary>Parses a blob ticket.</summary>
     public static BlobTicket Parse(string ticket)
     {
-        var body = DecodeBody(ticket, TicketPrefix);
+        var body = DecodeString(ticket, TicketKind);
 
         try
         {
-            var reader = new BufferReader(body);
-            var hash = new Hash(reader.ReadBytes(Hash.Size));
+            var reader = new PostcardReader(body);
+
+            var variant = reader.ReadVariant();
+            if (variant != 0)
+            {
+                throw new FormatException($"Unsupported blob ticket variant {variant}.");
+            }
+
             var endpointId = reader.ReadEndpointId();
 
-            var count = reader.ReadVarInt();
-            var addresses = new List<System.Net.IPEndPoint>((int)Math.Min(count, 64));
-            for (ulong i = 0; i < count; i++)
-            {
-                addresses.Add(reader.ReadIPEndPoint());
-            }
-
-            var relayText = reader.ReadString();
             RelayUrl? relayUrl = null;
-            if (relayText.Length > 0 && !RelayUrl.TryParse(relayText, out relayUrl))
+            if (reader.ReadOption())
             {
-                throw new FormatException($"Ticket carries an invalid relay url '{relayText}'.");
+                var relayText = reader.ReadString();
+                if (!RelayUrl.TryParse(relayText, out relayUrl))
+                {
+                    throw new FormatException($"Ticket carries an invalid relay url '{relayText}'.");
+                }
             }
 
-            return new BlobTicket(new EndpointAddr(endpointId, addresses, relayUrl), hash);
+            var count = reader.ReadLength();
+            var addresses = new List<System.Net.IPEndPoint>(Math.Min(count, 64));
+            for (var i = 0; i < count; i++)
+            {
+                addresses.Add(reader.ReadSocketAddress());
+            }
+
+            var format = reader.ReadVariant() switch
+            {
+                0 => BlobFormat.Raw,
+                1 => BlobFormat.HashSeq,
+                var other => throw new FormatException($"Unknown blob format {other}."),
+            };
+
+            var hash = new Hash(reader.ReadRawBytes(Hash.Size));
+            reader.EnsureFullyConsumed();
+
+            return new BlobTicket(new EndpointAddr(endpointId, addresses, relayUrl), hash, format);
         }
         catch (Exception ex) when (ex is IrohProtocolException or ArgumentException)
         {

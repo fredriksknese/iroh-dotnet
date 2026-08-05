@@ -1,16 +1,23 @@
 # Architecture
 
-How iroh-dotnet is put together, and where it deliberately differs from Rust iroh.
+How iroh-dotnet is put together, and where it currently differs from Rust iroh.
+
+Which of these differences are deliberate and which are simply not done yet is tracked in
+[the wire compatibility ledger](wire-compatibility.md). Everything in this document below the
+identity layer describes the managed transport, which is on its way out: iroh runs on a QUIC
+`System.Net.Quic` cannot imitate, so the transport is moving to `native/iroh-quic-ffi`.
 
 ## The two constraints that shaped everything
 
 **1. .NET QUIC cannot do raw public keys.** iroh authenticates connections with TLS raw public keys
 (RFC 7250) carrying an Ed25519 endpoint key. `System.Net.Quic` exposes no RFC 7250 path, and on
-Windows it runs on Schannel, which rejects Ed25519 certificates outright. Matching iroh on the wire
-would mean writing QUIC and TLS 1.3 from scratch in managed code.
+Windows it runs on Schannel, which rejects Ed25519 certificates outright.
 
-**2. MsQuic owns its UDP socket.** iroh's `magicsock` sits underneath QUIC and decides, per packet,
-whether it goes out directly or through a relay. .NET offers no way to give QUIC a transport.
+**2. MsQuic owns its UDP socket.** iroh's socket layer sits underneath QUIC and decides, per packet,
+which path it goes out on. .NET offers no way to give QUIC a transport.
+
+Both are constraints on *managed* QUIC, which is why they stop applying once the native transport
+lands rather than being permanent facts about the port.
 
 ## Identity binding
 
@@ -28,10 +35,13 @@ which is what `RejectsAStolenIdentityBinding` tests.
 Both sides present one, so every connection is mutually authenticated by public key. The client
 additionally checks that the identity it got is the identity it dialled.
 
-Two practical notes. The certificate carries both `serverAuth` and `clientAuth` EKUs, because
-Schannel refuses a certificate for client authentication without the latter. And on Windows the
+Three practical notes. The certificate carries both `serverAuth` and `clientAuth` EKUs, because
+Schannel refuses a certificate for client authentication without the latter. On Windows the
 private key has to round-trip through a PKCS#12 blob into a key container, because Schannel cannot
-use a key that exists only in memory; elsewhere an ephemeral key is used.
+use a key that exists only in memory; elsewhere an ephemeral key is used. And the subject
+alternative name is the endpoint's iroh server name — its identity in DNSSEC base32 under
+`.iroh.invalid`, as `EndpointName` builds it — which is the one part of this certificate that is
+already what iroh expects.
 
 ## MagicSocket: a loopback shim
 
@@ -64,10 +74,13 @@ is both simpler and faster; the shim is used for relayed peers and for paths tha
 
 ## Hole-punching
 
+> This is the one layer with no upstream counterpart left. iroh 1.0 removed its disco protocol and
+> moved path discovery and validation into QUIC itself, so this does not need translating to
+> interoperate — it needs deleting, once the native transport can take over.
+
 Disco messages share the outer UDP socket with QUIC traffic and are distinguished by a magic
-prefix, the same trick iroh uses. Every message is signed by its sender: the contents are transport
-addresses an on-path observer can see anyway, but nobody gets to forge a peer into believing an
-address works.
+prefix. Every message is signed by its sender: the contents are transport addresses an on-path
+observer can see anyway, but nobody gets to forge a peer into believing an address works.
 
 1. Two endpoints meet over a relay.
 2. Each sends `CallMeMaybe` over the relay, listing its candidate addresses (local interfaces plus

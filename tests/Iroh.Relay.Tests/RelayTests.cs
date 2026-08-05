@@ -60,8 +60,10 @@ public class RelayProtocolTests
     }
 
     [Fact]
-    public void WebSocketUriKeepsTheNormalizedHost()
+    public void WebSocketUriUsesTheTlsHost()
     {
+        // The url keeps its trailing dot so that it encodes the way iroh encodes it; the name
+        // handed to TLS does not, because Windows rejects the mismatch.
         var url = new RelayUrl("https://relay.example.com./");
         var uri = RelayProtocol.ToWebSocketUri(url);
 

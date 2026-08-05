@@ -4,53 +4,47 @@ namespace Iroh.Base;
 
 /// <summary>
 /// A ticket is a self-contained, copy-pasteable string that carries everything a peer needs to
-/// reach something: a prefix naming the kind, then z-base-32 of a versioned binary body.
+/// reach something: a lowercase prefix naming the kind, then base32 of a postcard-encoded body.
 /// </summary>
+/// <remarks>
+/// Versioning is each ticket's own business rather than the format's. Both tickets here follow
+/// iroh's convention of wrapping the body in a single-variant enum, which costs one byte and
+/// leaves room to add a second layout later without breaking readers of the first.
+/// </remarks>
 public abstract class Ticket
 {
-    /// <summary>Current ticket body version, bumped when a body layout changes.</summary>
-    protected const byte CurrentVersion = 1;
-
     /// <summary>The prefix identifying this kind of ticket, e.g. <c>endpoint</c>.</summary>
-    public abstract string Prefix { get; }
+    public abstract string Kind { get; }
 
-    /// <summary>Writes the ticket body, excluding the version byte.</summary>
-    protected abstract void WriteBody(BufferWriter writer);
+    /// <summary>Encodes the ticket body.</summary>
+    public abstract byte[] EncodeBytes();
+
+    /// <summary>Encodes the ticket into its canonical string form.</summary>
+    public string EncodeString() => Kind + Base32.EncodeLower(EncodeBytes());
 
     /// <inheritdoc/>
-    public override string ToString()
-    {
-        var writer = new BufferWriter();
-        writer.WriteByte(CurrentVersion);
-        WriteBody(writer);
-        return Prefix + ZBase32.Encode(writer.WrittenSpan);
-    }
+    public override string ToString() => EncodeString();
 
     /// <summary>
-    /// Splits a ticket string into its body bytes, verifying the prefix and version.
+    /// Splits a ticket string into its body bytes, verifying the prefix.
     /// </summary>
-    protected static byte[] DecodeBody(string ticket, string expectedPrefix)
+    /// <exception cref="FormatException">The prefix is wrong or the body is not base32.</exception>
+    protected static byte[] DecodeString(string ticket, string expectedKind)
     {
         ArgumentException.ThrowIfNullOrEmpty(ticket);
-        ArgumentException.ThrowIfNullOrEmpty(expectedPrefix);
+        ArgumentException.ThrowIfNullOrEmpty(expectedKind);
 
-        if (!ticket.StartsWith(expectedPrefix, StringComparison.Ordinal))
+        if (!ticket.StartsWith(expectedKind, StringComparison.Ordinal))
         {
-            throw new FormatException($"Expected a ticket starting with '{expectedPrefix}'.");
+            throw new FormatException($"Expected a ticket starting with '{expectedKind}'.");
         }
 
-        if (!ZBase32.TryDecode(ticket.AsSpan(expectedPrefix.Length), out var decoded) || decoded.Length == 0)
+        if (!Base32.TryDecode(ticket.AsSpan(expectedKind.Length), out var decoded) || decoded.Length == 0)
         {
-            throw new FormatException("Ticket body is not valid z-base-32.");
+            throw new FormatException("Ticket body is not valid base32.");
         }
 
-        if (decoded[0] != CurrentVersion)
-        {
-            throw new FormatException(
-                $"Unsupported ticket version {decoded[0]}; this build understands version {CurrentVersion}.");
-        }
-
-        return decoded[1..];
+        return decoded;
     }
 }
 
@@ -61,7 +55,7 @@ public abstract class Ticket
 public sealed class EndpointTicket : Ticket
 {
     /// <summary>The prefix used by endpoint tickets.</summary>
-    public const string TicketPrefix = "endpoint";
+    public const string TicketKind = "endpoint";
 
     /// <summary>Creates a ticket for <paramref name="address"/>.</summary>
     public EndpointTicket(EndpointAddr address)
@@ -74,51 +68,38 @@ public sealed class EndpointTicket : Ticket
     public EndpointAddr Address { get; }
 
     /// <inheritdoc/>
-    public override string Prefix => TicketPrefix;
+    public override string Kind => TicketKind;
 
     /// <inheritdoc/>
-    protected override void WriteBody(BufferWriter writer)
+    public override byte[] EncodeBytes()
     {
-        ArgumentNullException.ThrowIfNull(writer);
-
-        writer.WriteEndpointId(Address.EndpointId);
-        writer.WriteVarInt((ulong)Address.DirectAddresses.Length);
-        foreach (var direct in Address.DirectAddresses)
-        {
-            writer.WriteIPEndPoint(direct);
-        }
-
-        writer.WriteString(Address.RelayUrl?.ToString() ?? string.Empty);
+        var writer = new PostcardWriter(64);
+        writer.WriteVariant(0);
+        Address.Write(writer);
+        return writer.ToArray();
     }
 
     /// <summary>Parses an endpoint ticket.</summary>
     /// <exception cref="FormatException">The ticket is malformed.</exception>
     public static EndpointTicket Parse(string ticket)
     {
-        var body = DecodeBody(ticket, TicketPrefix);
+        var body = DecodeString(ticket, TicketKind);
 
         try
         {
-            var reader = new BufferReader(body);
-            var endpointId = reader.ReadEndpointId();
+            var reader = new PostcardReader(body);
 
-            var count = reader.ReadVarInt();
-            var addresses = new List<System.Net.IPEndPoint>((int)Math.Min(count, 64));
-            for (ulong i = 0; i < count; i++)
+            var variant = reader.ReadVariant();
+            if (variant != 0)
             {
-                addresses.Add(reader.ReadIPEndPoint());
+                throw new FormatException($"Unsupported endpoint ticket variant {variant}.");
             }
 
-            var relayText = reader.ReadString();
-            RelayUrl? relayUrl = null;
-            if (relayText.Length > 0 && !RelayUrl.TryParse(relayText, out relayUrl))
-            {
-                throw new FormatException($"Ticket carries an invalid relay url '{relayText}'.");
-            }
-
-            return new EndpointTicket(new EndpointAddr(endpointId, addresses, relayUrl));
+            var address = EndpointAddr.Read(ref reader);
+            reader.EnsureFullyConsumed();
+            return new EndpointTicket(address);
         }
-        catch (IrohProtocolException ex)
+        catch (Exception ex) when (ex is IrohProtocolException or ArgumentException)
         {
             throw new FormatException("Ticket body is malformed.", ex);
         }

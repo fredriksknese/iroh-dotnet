@@ -37,15 +37,34 @@ public readonly struct Hash : IEquatable<Hash>
     /// <summary>Copies the hash into a new array.</summary>
     public byte[] ToArray() => Span.ToArray();
 
-    /// <summary>Parses the z-base-32 form.</summary>
+    /// <summary>Parses the hex or base32 form.</summary>
     public static Hash Parse(string text) =>
         TryParse(text, out var hash) ? hash : throw new FormatException($"'{text}' is not a valid hash.");
 
-    /// <summary>Parses the z-base-32 form, returning false instead of throwing.</summary>
+    /// <summary>Parses the hex or base32 form, returning false instead of throwing.</summary>
+    /// <remarks>
+    /// 64 characters are read as hex and anything else as base32, the same split iroh-blobs makes.
+    /// </remarks>
     public static bool TryParse(string? text, out Hash hash)
     {
         hash = default;
-        if (string.IsNullOrEmpty(text) || !ZBase32.TryDecode(text, out var decoded) || decoded.Length != Size)
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        byte[] decoded;
+        if (text.Length == Size * 2)
+        {
+            var bytes = new byte[Size];
+            if (!Hex.TryDecode(text, bytes))
+            {
+                return false;
+            }
+
+            decoded = bytes;
+        }
+        else if (!Base32.TryDecode(text, out decoded) || decoded.Length != Size)
         {
             return false;
         }
@@ -54,11 +73,14 @@ public readonly struct Hash : IEquatable<Hash>
         return true;
     }
 
-    /// <inheritdoc/>
-    public override string ToString() => ZBase32.Encode(Span);
+    /// <summary>The hex form, which is what iroh-blobs renders a hash as.</summary>
+    public override string ToString() => Convert.ToHexStringLower(Span);
+
+    /// <summary>The base32 form, which iroh-blobs also accepts.</summary>
+    public string ToBase32String() => Base32.EncodeLower(Span);
 
     /// <summary>A short prefix, for logs.</summary>
-    public string ToShortString() => ToString()[..8];
+    public string ToShortString() => ToString()[..10];
 
     /// <inheritdoc/>
     public bool Equals(Hash other) => Span.SequenceEqual(other.Span);
