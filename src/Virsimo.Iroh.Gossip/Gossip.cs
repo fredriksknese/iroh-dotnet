@@ -58,7 +58,7 @@ public sealed class GossipOptions
 public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 {
     /// <summary>The ALPN this protocol negotiates.</summary>
-    public const string Alpn = "irohnet/gossip/0";
+    public const string Alpn = "/iroh-gossip/1";
 
     private const int MaxFrameSize = 1 << 20;
 
@@ -192,11 +192,50 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
             if (_unreachable.TryAdd(peer, true))
             {
-                await HandlePeerLostAsync(peer).ConfigureAwait(false);
+                await HandlePeerDisconnectedAsync(peer).ConfigureAwait(false);
             }
             else
             {
                 await DropLinkAsync(peer).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Decides which of two connections to the same peer to keep.
+    /// </summary>
+    /// <remarks>
+    /// Two endpoints that dial each other at the same time end up with two connections and have to
+    /// discard the same one, or each closes the connection the other kept and both lose the peer.
+    /// Comparing identities gives both sides the same answer without an exchange: the connection
+    /// dialled by the lower endpoint id wins.
+    /// </remarks>
+    private bool TryRegister(PeerLink link)
+    {
+        var weShouldDial = _endpoint.EndpointId.Span.SequenceCompareTo(link.Peer.Span) < 0;
+
+        while (true)
+        {
+            if (_links.TryAdd(link.Peer, link))
+            {
+                return true;
+            }
+
+            if (!_links.TryGetValue(link.Peer, out var existing))
+            {
+                continue;
+            }
+
+            if (link.IsOutbound != weShouldDial || existing.IsOutbound == weShouldDial)
+            {
+                return false;
+            }
+
+            if (_links.TryUpdate(link.Peer, link, existing))
+            {
+                // The displaced link's own loop finds it is no longer the registered one and closes
+                // without touching this peer's membership.
+                return true;
             }
         }
     }
@@ -214,20 +253,17 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         var link = new PeerLink(peer, connection, stream, ownsConnection: true);
 
-        if (!_links.TryAdd(peer, link))
-        {
-            await link.DisposeAsync().ConfigureAwait(false);
-            return _links[peer];
-        }
-
-        // Keep reading from a link we dialled, so messages coming back arrive too.
+        // Keep reading from a link we dialled, so messages coming back arrive too. Whether this
+        // link or one the peer dialled ends up registered is settled inside.
         RunLinkAsync(link, _shutdown.Token).Forget(_logger);
-        return link;
+
+        // Send over whichever link won, so a message is never written to one about to be closed.
+        return _links.TryGetValue(peer, out var winner) ? winner : link;
     }
 
     private async Task RunLinkAsync(PeerLink link, CancellationToken cancellationToken)
     {
-        _links[link.Peer] = link;
+        var registered = TryRegister(link);
         _unreachable.TryRemove(link.Peer, out _);
 
         try
@@ -259,11 +295,44 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
         }
         finally
         {
-            await HandlePeerLostAsync(link.Peer).ConfigureAwait(false);
+            if (registered)
+            {
+                await HandlePeerLostAsync(link).ConfigureAwait(false);
+            }
+            else
+            {
+                await link.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
-    private async Task HandlePeerLostAsync(EndpointId peer)
+    /// <summary>
+    /// Tears down the membership state for a peer whose link ended.
+    /// </summary>
+    /// <remarks>
+    /// Only the link that is still the registered one may do this. A duplicate connection closing
+    /// says nothing about whether the peer is reachable, and treating it as a disconnect would drop
+    /// a peer that is still on the other end of a healthy link.
+    /// </remarks>
+    private async Task HandlePeerLostAsync(PeerLink link)
+    {
+        if (!_links.TryRemove(new KeyValuePair<EndpointId, PeerLink>(link.Peer, link)))
+        {
+            await link.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+
+        await link.DisposeAsync().ConfigureAwait(false);
+
+        foreach (var topic in _topics.Values)
+        {
+            var actions = topic.Protocol.PeerDisconnected(link.Peer);
+            await ApplyAsync(topic, actions, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Drops a peer we were told to disconnect from, whichever link it is on.</summary>
+    private async Task HandlePeerDisconnectedAsync(EndpointId peer)
     {
         await DropLinkAsync(peer).ConfigureAwait(false);
 
@@ -309,6 +378,19 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
                         await ApplyAsync(topic, topic.Protocol.Join(topic.Bootstrap), cancellationToken)
                             .ConfigureAwait(false);
+                    }
+
+                    // A view that is short of peers is topped up from the reserve, so a promotion
+                    // that did not land is retried rather than leaving the overlay thinner.
+                    var topUp = topic.Protocol.TopUpActiveView();
+                    if (topUp.Count > 0)
+                    {
+                        foreach (var action in topUp.OfType<GossipAction.Send>())
+                        {
+                            _unreachable.TryRemove(action.To, out _);
+                        }
+
+                        await ApplyAsync(topic, topUp, cancellationToken).ConfigureAwait(false);
                     }
 
                     if (sinceShuffle >= _options.ShuffleInterval)
@@ -401,14 +483,18 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         public EndpointId Peer { get; } = peer;
 
+        /// <summary>Whether we dialled this connection, rather than accepting it.</summary>
+        public bool IsOutbound { get; } = ownsConnection;
+
         public async Task SendAsync(TopicId topic, GossipMessage message, CancellationToken cancellationToken)
         {
-            var body = message.Encode();
-            var frame = new byte[4 + 32 + body.Length];
+            // The frame body is the postcard encoding of iroh's `Message { topic, message }`,
+            // which puts the topic's 32 raw bytes first and the message straight after.
+            var body = new GossipFrame(topic.Value, message).Encode();
+            var frame = new byte[4 + body.Length];
 
-            BinaryPrimitives.WriteInt32BigEndian(frame, 32 + body.Length);
-            topic.Value.Span.CopyTo(frame.AsSpan(4));
-            body.CopyTo(frame.AsSpan(36));
+            BinaryPrimitives.WriteInt32BigEndian(frame, body.Length);
+            body.CopyTo(frame.AsSpan(4));
 
             await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -443,8 +529,8 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
                 return null;
             }
 
-            var topic = new TopicId(new Hash32(body.AsSpan(0, 32)));
-            return (topic, GossipMessage.Decode(body.AsSpan(32)));
+            var frame = GossipFrame.Decode(body);
+            return (new TopicId(frame.Topic), frame.Message);
         }
 
         private async Task<bool> ReadAtLeastAsync(Memory<byte> destination, CancellationToken cancellationToken)
@@ -473,7 +559,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
             await stream.DisposeAsync().ConfigureAwait(false);
 
-            if (ownsConnection)
+            if (IsOutbound)
             {
                 await connection.DisposeAsync().ConfigureAwait(false);
             }

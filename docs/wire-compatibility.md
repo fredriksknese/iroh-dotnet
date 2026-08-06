@@ -20,10 +20,11 @@ tracks how far that is true, layer by layer, against **iroh 1.0.3** (`iroh-base`
 | Relay client | **Compatible** — iroh's own |
 | Relay **server** | **Incompatible** |
 | Blobs protocol | **Incompatible** |
-| Gossip protocol | **Incompatible** |
+| Gossip wire format | **Compatible** |
+| Gossip networking | **Has a known regression** |
 
-Everything up to and including a connection interoperates. What runs *on* a connection — the blobs
-and gossip protocols — does not yet, and neither does the relay server in this repo.
+Everything up to and including a connection interoperates, and gossip messages are now iroh's on
+the wire. Blobs does not interoperate yet, and neither does the relay server in this repo.
 
 ## How the transport works
 
@@ -106,15 +107,54 @@ Bringing the server onto iroh's protocol is well-specified work with no unknowns
 
 Until then, point an endpoint at n0's relays or at a Rust `iroh-relay` instance.
 
-### Blobs and gossip
+### Gossip: the wire format is done, the networking has a regression
 
-Both are postcard-encoded protocols over a negotiated ALPN, and both now sit on a transport that
-already interoperates — so unlike before, they are the only thing standing between them and talking
-to Rust peers. Blobs additionally needs the bao verified-streaming format rather than the one in
-`VerifiedStream`.
+The message encoding is iroh's, checked field by field against `iroh-gossip`:
+
+- the ALPN is `/iroh-gossip/1`;
+- a frame is a big-endian `u32` length, then postcard of `Message { topic, message }` — the topic's
+  32 raw bytes followed by the message;
+- the message is a two-level enum, `Swarm` (0) for membership or `Gossip` (1) for broadcast, then
+  the variant within that layer;
+- `Join` carries optional peer data rather than a ttl, the forwarder chooses the walk length;
+  `Neighbor` carries a priority; `Disconnect` carries `alive` and an obsolete `_respond` that is on
+  the wire and so is kept; a broadcast carries its own message id, its content, and a scope that is
+  either `Swarm(round)` or `Neighbors`.
+
+Three real bugs turned up while aligning the state machine, and are fixed: a duplicate connection
+closing tore down the peer's membership even though a healthy link remained; two endpoints dialling
+each other at the same time each discarded the connection the other kept, so both lost the peer;
+and a peer whose link ended was dropped from the passive view too, leaving nothing to re-dial.
+
+**What is not fixed:** with three nodes bootstrapping off one, the bootstrap node ends up holding
+only one of the two joiners perhaps a third of the time, while the joiner it dropped still believes
+it is connected. `ThreeNodesShareABroadcast` catches it and fails when it happens. This is a
+regression from the state machine changes above and it is the next thing to fix — it is a defect in
+this repo's own networking layer rather than a wire-format problem, so it does not affect whether
+messages are compatible, only whether the overlay forms reliably.
+
+### Blobs
+
+Not started. The format is known, and none of it is unusual:
+
+- the ALPN is `/iroh-bytes/4`;
+- a request is one byte of request type — `Get` is 0 — then a postcard `GetRequest { hash, ranges }`
+  read to the end of the stream;
+- `ranges` is a `ChunkRangesSeq`, encoded as a sequence of `(delta, RangeSpec)` where the deltas
+  count blobs and each `RangeSpec` is a sequence of delta-encoded chunk boundaries. Requesting a
+  whole single blob is `02 00 01 00 01 00`: two entries, the first selecting everything from chunk
+  zero, the second selecting nothing from the next blob onwards;
+- the response, per blob, is the size as a little-endian `u64` followed by the bao encoding of the
+  requested ranges.
+
+The work is the bao encoding. iroh uses a chunk group size of 16 KiB
+(`BlockSize::from_chunk_log(4)`), so the tree's leaves are 16 KiB rather than BLAKE3's 1 KiB chunks,
+and the outboard only holds chaining values down to that granularity. `VerifiedStream` implements a
+different tree, so it has to be replaced rather than adapted, and `Blake3` needs to expose subtree
+chaining values at that block size.
 
 ## Order of work
 
-1. **Blobs**, which is the protocol most people want across implementations.
-2. **Gossip.**
+1. **The gossip bootstrap race**, because it is a regression.
+2. **Blobs**, which is the protocol most people want across implementations.
 3. **The relay server**, which is only needed to run your own relay rather than n0's.

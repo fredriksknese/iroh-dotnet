@@ -13,35 +13,78 @@ public class GossipMessageTests
     [Fact]
     public void EveryMessageRoundTrips()
     {
+        var topic = TopicId.FromName("round-trip");
         var peer = SecretKey.Generate().PublicKey;
         var id = GossipState.MessageId("hello"u8);
+        var data = new PeerData("addresses"u8.ToArray());
 
-        AssertRoundTrips(GossipMessage.Join(6));
-        AssertRoundTrips(GossipMessage.ForwardJoin(peer, 3));
-        AssertRoundTrips(GossipMessage.Neighbor(peer));
-        AssertRoundTrips(GossipMessage.Disconnect());
-        AssertRoundTrips(GossipMessage.Shuffle(peer, [peer]));
-        AssertRoundTrips(GossipMessage.ShuffleReply([peer]));
-        AssertRoundTrips(GossipMessage.IHave([id]));
-        AssertRoundTrips(GossipMessage.Graft(id));
-        AssertRoundTrips(GossipMessage.Prune());
+        AssertRoundTrips(topic, GossipMessage.Join());
+        AssertRoundTrips(topic, GossipMessage.Join(data));
+        AssertRoundTrips(topic, GossipMessage.ForwardJoin(new PeerInfo(peer, data), 3));
+        AssertRoundTrips(topic, GossipMessage.Neighbor(Priority.High));
+        AssertRoundTrips(topic, GossipMessage.Neighbor(Priority.Low, data));
+        AssertRoundTrips(topic, GossipMessage.Disconnect(alive: false));
+        AssertRoundTrips(topic, GossipMessage.Shuffle(peer, [PeerInfo.Of(peer)], 6));
+        AssertRoundTrips(topic, GossipMessage.ShuffleReply([PeerInfo.Of(peer)]));
+        AssertRoundTrips(topic, GossipMessage.IHave([new GossipMessage.IHaveEntry(id, 2)]));
+        AssertRoundTrips(topic, GossipMessage.Graft(id, 1));
+        AssertRoundTrips(topic, GossipMessage.Graft(null, 0));
+        AssertRoundTrips(topic, GossipMessage.Prune());
+        AssertRoundTrips(topic, GossipMessage.Gossip(id, "payload"u8.ToArray(), new DeliveryScope.Neighbors()));
 
-        var gossip = (GossipMessage.GossipData)GossipMessage.Decode(
-            GossipMessage.Gossip("payload"u8.ToArray(), 2).Encode());
-        Assert.Equal(2, gossip.Round);
-        Assert.Equal("payload", Encoding.UTF8.GetString(gossip.Payload.Span));
+        var frame = GossipFrame.Decode(
+            new GossipFrame(
+                topic.Value,
+                GossipMessage.Gossip(id, "payload"u8.ToArray(), new DeliveryScope.Swarm(2))).Encode());
+
+        Assert.Equal(topic.Value, frame.Topic);
+        var gossip = Assert.IsType<GossipMessage.GossipData>(frame.Message);
+        Assert.Equal(2, Assert.IsType<DeliveryScope.Swarm>(gossip.Scope).Round);
+        Assert.Equal("payload", Encoding.UTF8.GetString(gossip.Content.Span));
 
         // Compared by encoding rather than by value: the list-carrying variants are records whose
         // members compare by reference, which would make this test pass for the wrong reason.
-        static void AssertRoundTrips(GossipMessage message) =>
-            Assert.Equal(message.Encode(), GossipMessage.Decode(message.Encode()).Encode());
+        static void AssertRoundTrips(TopicId topic, GossipMessage message)
+        {
+            var encoded = new GossipFrame(topic.Value, message).Encode();
+            Assert.Equal(encoded, GossipFrame.Decode(encoded).Encode());
+        }
+    }
+
+    [Fact]
+    public void MatchesIrohsEncoding()
+    {
+        // Hand-checked against iroh-gossip's types: a frame is the topic's 32 raw bytes, then the
+        // postcard encoding of `Message` — outer variant for the layer, inner for the message.
+        var topic = new TopicId(new Hash32(new byte[32]));
+
+        var join = new GossipFrame(topic.Value, GossipMessage.Join()).Encode();
+        Assert.Equal(
+            new string('0', 64) + "0000" + "00",   // topic, Swarm/Join, None
+            Convert.ToHexStringLower(join));
+
+        var prune = new GossipFrame(topic.Value, GossipMessage.Prune()).Encode();
+        Assert.Equal(
+            new string('0', 64) + "0101",          // topic, Gossip/Prune
+            Convert.ToHexStringLower(prune));
+
+        var disconnect = new GossipFrame(topic.Value, GossipMessage.Disconnect(alive: true)).Encode();
+        Assert.Equal(
+            new string('0', 64) + "0005" + "0100", // topic, Swarm/Disconnect, alive, respond
+            Convert.ToHexStringLower(disconnect));
+
+        var neighbours = new GossipFrame(topic.Value, GossipMessage.Neighbor(Priority.Low)).Encode();
+        Assert.Equal(
+            new string('0', 64) + "0004" + "01" + "00", // topic, Swarm/Neighbor, Low, no data
+            Convert.ToHexStringLower(neighbours));
     }
 
     [Fact]
     public void MalformedMessagesAreRejected()
     {
-        Assert.Throws<IrohProtocolException>(() => GossipMessage.Decode([99]));
-        Assert.Throws<IrohProtocolException>(() => GossipMessage.Decode([]));
+        Assert.Throws<IrohProtocolException>(() => GossipFrame.Decode(new byte[32]));
+        Assert.Throws<IrohProtocolException>(() => GossipFrame.Decode([]));
+        Assert.Throws<IrohProtocolException>(() => GossipFrame.Decode([.. new byte[32], 9, 9]));
     }
 }
 
@@ -265,7 +308,19 @@ public class GossipNetworkTests
                 await Task.Delay(50, TestContext.Current.CancellationToken);
             }
 
-            Assert.Equal(2, a.Neighbors.Count);
+            // Known defect: this fails perhaps a third of the time, with the bootstrap node holding
+            // one of the two joiners while the missing joiner still believes it is connected. See
+            // docs/wire-compatibility.md. The message dumps both sides' views, because which peer
+            // is missing and what it thinks is what identifies the race.
+            Assert.True(
+                a.Neighbors.Count == 2,
+                $"the bootstrap node adopted {a.Neighbors.Count} of 2 joiners: " +
+                $"a={endpointA.EndpointId.ToShortString()} " +
+                $"b={endpointB.EndpointId.ToShortString()} " +
+                $"c={endpointC.EndpointId.ToShortString()}, " +
+                $"a sees [{string.Join(", ", a.Neighbors.Select(n => n.ToShortString()))}], " +
+                $"b sees [{string.Join(", ", b.Neighbors.Select(n => n.ToShortString()))}], " +
+                $"c sees [{string.Join(", ", c.Neighbors.Select(n => n.ToShortString()))}]");
 
             await a.BroadcastAsync("hello everyone"u8.ToArray(), Ct);
 

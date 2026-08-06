@@ -134,7 +134,7 @@ public sealed class GossipState
         foreach (var peer in bootstrap.Where(p => p != _self))
         {
             _passiveView.Add(peer);
-            actions.Add(new GossipAction.Send(peer, GossipMessage.Join(_config.ActiveRandomWalkLength)));
+            actions.Add(new GossipAction.Send(peer, GossipMessage.Join()));
         }
 
         return actions;
@@ -168,12 +168,18 @@ public sealed class GossipState
                 HandleForwardJoin(from, forwardJoin, actions);
                 break;
 
-            case GossipMessage.NeighborMessage neighbor:
-                AddActive(neighbor.Peer == default ? from : neighbor.Peer, actions);
+            case GossipMessage.NeighborMessage:
+                AddActive(from, actions);
                 break;
 
-            case GossipMessage.DisconnectMessage:
+            case GossipMessage.DisconnectMessage disconnect:
                 RemoveActive(from, actions);
+                if (disconnect.Alive)
+                {
+                    // Out of room rather than going away, so it stays a candidate for later.
+                    AddPassive(from);
+                }
+
                 break;
 
             case GossipMessage.ShuffleMessage shuffle:
@@ -181,9 +187,9 @@ public sealed class GossipState
                 break;
 
             case GossipMessage.ShuffleReplyMessage reply:
-                foreach (var peer in reply.Peers.Where(p => p != _self))
+                foreach (var peer in reply.Nodes.Where(p => p.Id != _self))
                 {
-                    AddPassive(peer);
+                    AddPassive(peer.Id);
                 }
 
                 break;
@@ -221,16 +227,53 @@ public sealed class GossipState
     {
         var actions = new List<GossipAction>();
         RemoveActive(peer, actions);
-        _passiveView.Remove(peer);
+
+        // Kept as a candidate rather than forgotten. A link can end for reasons that say nothing
+        // about the peer — a duplicate connection being closed, a transient network failure — and a
+        // peer dropped from both views can never be reached again, so the overlay loses it
+        // permanently instead of healing.
+        AddPassive(peer);
 
         // Promote a reserve peer so the overlay heals rather than slowly fragmenting.
         if (_activeView.Count < _config.ActiveViewCapacity && _passiveView.Count > 0)
         {
             var candidate = PickRandom(_passiveView);
-            actions.Add(new GossipAction.Send(candidate, GossipMessage.Neighbor(_self)));
+            actions.Add(new GossipAction.Send(
+                candidate,
+                GossipMessage.Neighbor(_activeView.Count == 0 ? Priority.High : Priority.Low)));
         }
 
         return actions;
+    }
+
+    /// <summary>
+    /// Asks reserve peers to join the active view while it is under strength.
+    /// </summary>
+    /// <remarks>
+    /// HyParView promotes on disconnect, but a promotion that fails — the dial did not land, the
+    /// connection was the loser of a simultaneous dial — leaves the view short with nothing to try
+    /// again. Running this on a timer is what turns a one-off failure into a delay instead of a
+    /// permanent hole in the overlay.
+    /// </remarks>
+    public IReadOnlyList<GossipAction> TopUpActiveView()
+    {
+        if (_activeView.Count >= _config.ActiveViewCapacity)
+        {
+            return [];
+        }
+
+        var candidates = _passiveView
+            .Where(peer => peer != _self && !_activeView.Contains(peer))
+            .OrderBy(_ => _random.Next())
+            .Take(_config.ActiveViewCapacity - _activeView.Count)
+            .ToArray();
+
+        return
+        [
+            .. candidates.Select(peer => new GossipAction.Send(
+                peer,
+                GossipMessage.Neighbor(_activeView.Count == 0 ? Priority.High : Priority.Low))),
+        ];
     }
 
     /// <summary>
@@ -250,18 +293,27 @@ public sealed class GossipState
             .Take(_config.ShuffleSize)
             .ToArray();
 
-        return [new GossipAction.Send(PickRandom(_activeView), GossipMessage.Shuffle(_self, sample))];
+        return
+        [
+            new GossipAction.Send(
+                PickRandom(_activeView),
+                GossipMessage.Shuffle(_self, [.. sample.Select(PeerInfo.Of)], _config.ShuffleRandomWalkLength)),
+        ];
     }
 
     private void HandleJoin(EndpointId from, GossipMessage.JoinMessage join, List<GossipAction> actions)
     {
         AddActive(from, actions);
-        actions.Add(new GossipAction.Send(from, GossipMessage.Neighbor(_self)));
+        actions.Add(new GossipAction.Send(from, GossipMessage.Neighbor(Priority.High)));
 
         // Pass the newcomer on so it does not end up attached only to whoever it happened to know.
-        foreach (var peer in _activeView.Where(p => p != from))
+        // The walk length is the forwarder's to choose, since the join itself carries no ttl.
+        var peer = new PeerInfo(from, join.Data);
+        foreach (var active in _activeView.Where(p => p != from))
         {
-            actions.Add(new GossipAction.Send(peer, GossipMessage.ForwardJoin(from, join.Ttl - 1)));
+            actions.Add(new GossipAction.Send(
+                active,
+                GossipMessage.ForwardJoin(peer, _config.ActiveRandomWalkLength)));
         }
     }
 
@@ -270,7 +322,7 @@ public sealed class GossipState
         GossipMessage.ForwardJoinMessage forwardJoin,
         List<GossipAction> actions)
     {
-        var joiner = forwardJoin.Peer;
+        var joiner = forwardJoin.Peer.Id;
         if (joiner == _self)
         {
             return;
@@ -279,7 +331,7 @@ public sealed class GossipState
         if (forwardJoin.Ttl <= 0 || _activeView.Count < _config.ActiveViewCapacity)
         {
             AddActive(joiner, actions);
-            actions.Add(new GossipAction.Send(joiner, GossipMessage.Neighbor(_self)));
+            actions.Add(new GossipAction.Send(joiner, GossipMessage.Neighbor(Priority.High)));
             return;
         }
 
@@ -290,7 +342,7 @@ public sealed class GossipState
         {
             actions.Add(new GossipAction.Send(
                 next[_random.Next(next.Length)],
-                GossipMessage.ForwardJoin(joiner, forwardJoin.Ttl - 1)));
+                GossipMessage.ForwardJoin(forwardJoin.Peer, forwardJoin.Ttl - 1)));
         }
     }
 
@@ -303,17 +355,23 @@ public sealed class GossipState
             .Take(_config.ShuffleSize)
             .ToArray();
 
-        actions.Add(new GossipAction.Send(from, GossipMessage.ShuffleReply(reply)));
+        actions.Add(new GossipAction.Send(from, GossipMessage.ShuffleReply([.. reply.Select(PeerInfo.Of)])));
 
-        foreach (var peer in shuffle.Peers.Where(p => p != _self))
+        foreach (var peer in shuffle.Nodes.Where(p => p.Id != _self))
         {
-            AddPassive(peer);
+            AddPassive(peer.Id);
         }
     }
 
     private void HandleGossip(EndpointId from, GossipMessage.GossipData data, List<GossipAction> actions)
     {
-        var id = MessageId(data.Payload.Span);
+        // The id travels with the message, but it is only worth acting on if it matches what the
+        // content actually hashes to — otherwise a peer could poison every cache downstream of it.
+        var id = MessageId(data.Content.Span);
+        if (!id.Equals(data.Id))
+        {
+            return;
+        }
 
         if (_seen.ContainsKey(id))
         {
@@ -325,19 +383,21 @@ public sealed class GossipState
             return;
         }
 
-        Remember(id, data.Payload);
+        Remember(id, data.Content);
         _missing.Remove(id);
 
         _eagerPeers.Add(from);
         _lazyPeers.Remove(from);
 
-        actions.Add(new GossipAction.Deliver(from, data.Payload));
-        Disseminate(id, data.Payload, from, data.Round + 1, actions);
+        actions.Add(new GossipAction.Deliver(from, data.Content));
+
+        var round = data.Scope is DeliveryScope.Swarm swarm ? swarm.Round : 0;
+        Disseminate(id, data.Content, from, round + 1, actions);
     }
 
     private void HandleIHave(EndpointId from, GossipMessage.IHaveMessage iHave, List<GossipAction> actions)
     {
-        foreach (var id in iHave.MessageIds)
+        foreach (var (id, round) in iHave.Entries)
         {
             if (_seen.ContainsKey(id))
             {
@@ -351,7 +411,7 @@ public sealed class GossipState
 
                 // First to announce it gets grafted: that is how a link that was pruned comes back
                 // when the tree needs it.
-                actions.Add(new GossipAction.Send(from, GossipMessage.Graft(id)));
+                actions.Add(new GossipAction.Send(from, GossipMessage.Graft(id, round)));
                 _eagerPeers.Add(from);
                 _lazyPeers.Remove(from);
             }
@@ -365,9 +425,11 @@ public sealed class GossipState
         _eagerPeers.Add(from);
         _lazyPeers.Remove(from);
 
-        if (_seen.TryGetValue(graft.MessageId, out var payload))
+        if (graft.Id is { } wanted && _seen.TryGetValue(wanted, out var payload))
         {
-            actions.Add(new GossipAction.Send(from, GossipMessage.Gossip(payload, 0)));
+            actions.Add(new GossipAction.Send(
+                from,
+                GossipMessage.Gossip(wanted, payload, new DeliveryScope.Swarm(graft.Round))));
         }
     }
 
@@ -385,7 +447,9 @@ public sealed class GossipState
                 continue;
             }
 
-            actions.Add(new GossipAction.Send(peer, GossipMessage.Gossip(payload, round)));
+            actions.Add(new GossipAction.Send(
+                peer,
+                GossipMessage.Gossip(id, payload, new DeliveryScope.Swarm(round))));
         }
 
         foreach (var peer in _lazyPeers)
@@ -395,7 +459,7 @@ public sealed class GossipState
                 continue;
             }
 
-            actions.Add(new GossipAction.Send(peer, GossipMessage.IHave([id])));
+            actions.Add(new GossipAction.Send(peer, GossipMessage.IHave([new GossipMessage.IHaveEntry(id, round)])));
         }
     }
 
@@ -417,7 +481,7 @@ public sealed class GossipState
             var evicted = PickRandom(_activeView.Where(p => p != peer).ToArray());
             RemoveActive(evicted, actions);
             AddPassive(evicted);
-            actions.Add(new GossipAction.Send(evicted, GossipMessage.Disconnect()));
+            actions.Add(new GossipAction.Send(evicted, GossipMessage.Disconnect(alive: true)));
         }
     }
 
@@ -495,6 +559,9 @@ public sealed class GossipConfig
 
     /// <summary>How many peers are exchanged in a shuffle.</summary>
     public int ShuffleSize { get; set; } = 8;
+
+    /// <summary>How far a shuffle request walks before it is answered.</summary>
+    public int ShuffleRandomWalkLength { get; set; } = 6;
 
     /// <summary>How many recent messages are remembered for deduplication.</summary>
     public int SeenCapacity { get; set; } = 4096;
