@@ -19,12 +19,14 @@ tracks how far that is true, layer by layer, against **iroh 1.0.3** (`iroh-base`
 | QUIC transport, paths, hole punching | **Compatible** — iroh's own |
 | Relay client | **Compatible** — iroh's own |
 | Relay **server** | **Incompatible** |
-| Blobs protocol | **Incompatible** |
+| Blobs request encoding | **Compatible** |
+| Blobs response encoding | **Incompatible** |
 | Gossip wire format | **Compatible** |
 | Gossip networking | **Has a known race** |
 
 Everything up to and including a connection interoperates, and gossip messages are now iroh's on
-the wire. Blobs does not interoperate yet, and neither does the relay server in this repo.
+the wire. Blobs is half done: a request is iroh's, a response is not, so the blobs ALPN is
+deliberately still this repo's own. The relay server does not interoperate either.
 
 ## How the transport works
 
@@ -153,28 +155,41 @@ What is known about it, for whoever picks it up:
 It is a defect in this repo's own overlay management rather than a wire-format problem: it affects
 whether the overlay forms reliably, not whether the messages are compatible.
 
-### Blobs
+### Blobs: the request is done, the response is not
 
-Not started. The format is known, and none of it is unusual:
+`Virsimo.Iroh.Blobs.Protocol` encodes iroh's `GetRequest`, checked against hand-derived byte
+vectors: a request type byte — `Get` is 0 — then the hash, then a `ChunkRangesSeq`.
 
-- the ALPN is `/iroh-bytes/4`;
-- a request is one byte of request type — `Get` is 0 — then a postcard `GetRequest { hash, ranges }`
-  read to the end of the stream;
-- `ranges` is a `ChunkRangesSeq`, encoded as a sequence of `(delta, RangeSpec)` where the deltas
-  count blobs and each `RangeSpec` is a sequence of delta-encoded chunk boundaries. Requesting a
-  whole single blob is `02 00 01 00 01 00`: two entries, the first selecting everything from chunk
-  zero, the second selecting nothing from the next blob onwards;
-- the response, per blob, is the size as a little-endian `u64` followed by the bao encoding of the
-  requested ranges.
+The range encoding is delta-encoded twice over and worth spelling out, because it is where the
+format is least obvious. A `ChunkRangesSeq` is a list of points at which the selection *changes*,
+not one entry per blob: an entry at offset *n* applies from blob *n* until the next entry, and the
+last one applies forever. Within an entry, a `ChunkRanges` is the boundaries between selected and
+unselected runs, and an odd number of them means the last run continues to the end of the blob.
+Both the offsets and the boundaries go on the wire as deltas.
 
-The work is the bao encoding. iroh uses a chunk group size of 16 KiB
-(`BlockSize::from_chunk_log(4)`), so the tree's leaves are 16 KiB rather than BLAKE3's 1 KiB chunks,
-and the outboard only holds chaining values down to that granularity. `VerifiedStream` implements a
-different tree, so it has to be replaced rather than adapted, and `Blake3` needs to expose subtree
-chaining values at that block size.
+That is what makes the common requests tiny. Everything in a sequence, however many blobs it has,
+is `01 00 01 00` — one entry, at blob zero, one boundary, at chunk zero. A single whole blob adds a
+closing entry that selects nothing from the next blob onwards, so the selection does not run on:
+`02 00 01 00 01 00`.
+
+**The ALPN is deliberately still this repo's own**, not `/iroh-bytes/4`. Advertising iroh's ALPN
+while the response format is not iroh's would let a Rust peer connect and then hand it bytes it
+cannot parse; an ALPN that does not match fails cleanly at the handshake instead, which is the
+better failure. It changes when the response does.
+
+**What remains is the response**, and it is the substantial half:
+
+- per blob, the size as a little-endian `u64`, then the bao encoding of the requested ranges;
+- iroh uses a chunk group size of 16 KiB (`BlockSize::from_chunk_log(4)`), so the tree's leaves are
+  16 KiB rather than BLAKE3's 1 KiB chunks and the outboard only holds chaining values down to that
+  granularity. Verifying a leaf means hashing 16 KiB as a BLAKE3 subtree and comparing it against
+  the chaining value its parent supplied;
+- `VerifiedStream` implements a different tree, so it has to be replaced rather than adapted, and
+  `Blake3` needs to expose subtree chaining values at that block size.
 
 ## Order of work
 
-1. **Blobs**, which is the protocol most people want across implementations.
+1. **The blobs response encoding**, which is bao at a 16 KiB chunk group size, and the ALPN switch
+   that goes with it.
 2. **The gossip bootstrap race.**
 3. **The relay server**, which is only needed to run your own relay rather than n0's.
