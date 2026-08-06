@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace Virsimo.Iroh.Blobs;
+namespace Virsimo.Iroh.Base;
 
 /// <summary>
 /// BLAKE3, implemented here rather than taken from a package because verified streaming needs the
@@ -24,6 +24,8 @@ public static class Blake3
     public const int HashSize = 32;
 
     private const uint ChunkStart = 1 << 0;
+    private const uint DeriveKeyContext = 1 << 5;
+    private const uint DeriveKeyMaterial = 1 << 6;
     private const uint ChunkEnd = 1 << 1;
     private const uint Parent = 1 << 2;
     private const uint Root = 1 << 3;
@@ -38,6 +40,39 @@ public static class Blake3
     [
         2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
     ];
+
+    /// <summary>
+    /// Derives a key from context and key material, which is BLAKE3's third mode.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The context string is hashed first, and its output becomes the initial state for hashing the
+    /// key material. That is what makes the result domain-separated: the same key material under a
+    /// different context gives an unrelated key, with no way to work backwards.
+    /// </para>
+    /// <para>
+    /// The relay handshake uses this rather than signing a challenge directly. A relay that chose
+    /// its challenge maliciously could otherwise collect a signature over bytes of its choosing;
+    /// signing a key derived from the challenge leaves it with nothing it can use elsewhere.
+    /// </para>
+    /// </remarks>
+    public static byte[] DeriveKey(string context, ReadOnlySpan<byte> keyMaterial)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        var contextKey = HashSubtree(
+            System.Text.Encoding.UTF8.GetBytes(context),
+            0,
+            isRoot: true,
+            Iv[..8],
+            DeriveKeyContext);
+
+        var derived = HashSubtree(keyMaterial, 0, isRoot: true, contextKey, DeriveKeyMaterial);
+
+        var result = new byte[HashSize];
+        WriteWords(derived, result);
+        return result;
+    }
 
     /// <summary>Hashes a complete input.</summary>
     public static byte[] Hash(ReadOnlySpan<byte> input)
@@ -62,14 +97,29 @@ public static class Blake3
     /// <summary>
     /// The chaining value of one chunk, as it appears in the tree.
     /// </summary>
-    internal static uint[] HashChunk(ReadOnlySpan<byte> chunk, ulong chunkIndex, bool isRoot)
+    public static uint[] HashChunk(ReadOnlySpan<byte> chunk, ulong chunkIndex, bool isRoot) =>
+        HashChunk(chunk, chunkIndex, isRoot, Iv[..8], 0);
+
+    /// <summary>
+    /// The chaining value of one chunk under a given key and mode flags.
+    /// </summary>
+    /// <remarks>
+    /// The key replaces the initialization vector, which is how keyed hashing and key derivation
+    /// are the same construction with a different starting state.
+    /// </remarks>
+    public static uint[] HashChunk(
+        ReadOnlySpan<byte> chunk,
+        ulong chunkIndex,
+        bool isRoot,
+        ReadOnlySpan<uint> key,
+        uint modeFlags)
     {
         if (chunk.Length > ChunkSize)
         {
             throw new ArgumentException("A chunk is at most 1024 bytes.", nameof(chunk));
         }
 
-        var cv = Iv[..8].ToArray();
+        var cv = key.ToArray();
         var blocks = Math.Max(1, (chunk.Length + BlockSize - 1) / BlockSize);
 
         Span<byte> block = stackalloc byte[BlockSize];
@@ -86,7 +136,7 @@ public static class Blake3
             block.Clear();
             chunk.Slice(offset, blockLength).CopyTo(block);
 
-            var flags = 0u;
+            var flags = modeFlags;
             if (i == 0)
             {
                 flags |= ChunkStart;
@@ -108,18 +158,27 @@ public static class Blake3
     }
 
     /// <summary>Combines two child chaining values into their parent.</summary>
-    internal static uint[] ParentCv(ReadOnlySpan<uint> left, ReadOnlySpan<uint> right, bool isRoot)
+    public static uint[] ParentCv(ReadOnlySpan<uint> left, ReadOnlySpan<uint> right, bool isRoot) =>
+        ParentCv(left, right, isRoot, Iv[..8], 0);
+
+    /// <summary>Combines two chaining values under a given key and mode flags.</summary>
+    public static uint[] ParentCv(
+        ReadOnlySpan<uint> left,
+        ReadOnlySpan<uint> right,
+        bool isRoot,
+        ReadOnlySpan<uint> key,
+        uint modeFlags)
     {
         Span<byte> block = stackalloc byte[BlockSize];
         WriteWords(left, block[..32]);
         WriteWords(right, block[32..]);
 
-        var flags = Parent | (isRoot ? Root : 0u);
-        return Compress(Iv[..8].ToArray(), block, 0, BlockSize, flags)[..8];
+        var flags = Parent | modeFlags | (isRoot ? Root : 0u);
+        return Compress(key.ToArray(), block, 0, BlockSize, flags)[..8];
     }
 
     /// <summary>Combines two child hashes into their parent hash.</summary>
-    internal static byte[] ParentHash(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, bool isRoot)
+    public static byte[] ParentHash(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, bool isRoot)
     {
         var parent = ParentCv(ReadWords(left), ReadWords(right), isRoot);
         var result = new byte[HashSize];
@@ -131,27 +190,36 @@ public static class Blake3
     /// Hashes a subtree covering <paramref name="input"/>, whose first chunk is
     /// <paramref name="chunkIndex"/>.
     /// </summary>
-    internal static uint[] HashSubtree(ReadOnlySpan<byte> input, ulong chunkIndex, bool isRoot)
+    public static uint[] HashSubtree(ReadOnlySpan<byte> input, ulong chunkIndex, bool isRoot) =>
+        HashSubtree(input, chunkIndex, isRoot, Iv[..8], 0);
+
+    /// <summary>The chaining value of a subtree under a given key and mode flags.</summary>
+    public static uint[] HashSubtree(
+        ReadOnlySpan<byte> input,
+        ulong chunkIndex,
+        bool isRoot,
+        ReadOnlySpan<uint> key,
+        uint modeFlags)
     {
         if (input.Length <= ChunkSize)
         {
-            return HashChunk(input, chunkIndex, isRoot);
+            return HashChunk(input, chunkIndex, isRoot, key, modeFlags);
         }
 
         var leftChunks = LeftChunkCount(input.Length);
         var split = (int)(leftChunks * ChunkSize);
 
-        var left = HashSubtree(input[..split], chunkIndex, isRoot: false);
-        var right = HashSubtree(input[split..], chunkIndex + leftChunks, isRoot: false);
+        var left = HashSubtree(input[..split], chunkIndex, isRoot: false, key, modeFlags);
+        var right = HashSubtree(input[split..], chunkIndex + leftChunks, isRoot: false, key, modeFlags);
 
-        return ParentCv(left, right, isRoot);
+        return ParentCv(left, right, isRoot, key, modeFlags);
     }
 
     /// <summary>
     /// How many chunks belong to the left subtree: the largest power of two strictly smaller than
     /// the total. This is what makes the tree shape depend only on length.
     /// </summary>
-    internal static ulong LeftChunkCount(long length)
+    public static ulong LeftChunkCount(long length)
     {
         var chunks = (ulong)((length + ChunkSize - 1) / ChunkSize);
         ulong left = 1;
@@ -163,7 +231,8 @@ public static class Blake3
         return left;
     }
 
-    internal static uint[] ReadWords(ReadOnlySpan<byte> bytes)
+    /// <summary>Reads little-endian words, as the compression function consumes them.</summary>
+    public static uint[] ReadWords(ReadOnlySpan<byte> bytes)
     {
         var words = new uint[bytes.Length / 4];
         for (var i = 0; i < words.Length; i++)
@@ -174,7 +243,8 @@ public static class Blake3
         return words;
     }
 
-    internal static void WriteWords(ReadOnlySpan<uint> words, Span<byte> destination)
+    /// <summary>Writes words back out in little-endian order.</summary>
+    public static void WriteWords(ReadOnlySpan<uint> words, Span<byte> destination)
     {
         for (var i = 0; i < words.Length; i++)
         {
