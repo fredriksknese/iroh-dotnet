@@ -1,21 +1,26 @@
 # Virsimo.Iroh
 
+> **Not ready for use.** This is work in progress and very much still moving. It has never been
+> run against a real Rust iroh peer, the package has not been published, and APIs will change
+> without notice. Read it, take ideas from it, but do not build on it yet.
+
 Networking by public key, for .NET. Dial a peer by its public key, get a direct QUIC connection when
 the network allows it, and fall back to a relay when it does not. Built on
 [iroh](https://github.com/n0-computer/iroh).
 
-```
-dotnet add package Virsimo.Iroh
-```
-
-Connections interoperate with Rust iroh: the transport is iroh's own, reached through a native
-library, and identities, addresses and tickets are byte-for-byte what it produces. The blobs and
-gossip protocols are not there yet —
-[`docs/wire-compatibility.md`](docs/wire-compatibility.md) tracks it layer by layer.
+Wire compatible with Rust iroh, layer by layer: the transport is iroh's own, reached through a
+native library, and identities, addresses, tickets, blobs, gossip and the relay protocol are all
+byte-for-byte what it produces — checked against the Rust source and, where upstream publishes
+them, its own test vectors. What has not been done is pointing a running Rust iroh at this one, so
+treat the formats as verified and end-to-end interop as untested.
+[`docs/wire-compatibility.md`](docs/wire-compatibility.md) has the ledger.
 
 > Not affiliated with [n0](https://n0.computer).
 
 ## Quickstart
+
+Build from source for now — `dotnet build Virsimo.Iroh.slnx`, which needs a Rust toolchain because
+it builds the native transport too. Nothing is on NuGet.
 
 Accepting side:
 

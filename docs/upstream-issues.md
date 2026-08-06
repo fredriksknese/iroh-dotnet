@@ -18,7 +18,7 @@ Verdicts:
 - **Addressed** — the bug cannot occur here, and the code that ensures it is named.
 - **Was addressed, now inherited** — the managed transport avoided it; iroh's transport is subject
   to it like any other iroh endpoint.
-- **Tracked** — applies to us, not done yet, filed in [our tracker](https://github.com/fredriksknese/Virsimo.Iroh/issues).
+- **Tracked** — applies to us, not done yet, filed in [our tracker](https://github.com/fredriksknese/iroh-dotnet/issues).
 - **N/A** — no analogue in this implementation, with the reason.
 
 ## Bounded resources and lifetimes

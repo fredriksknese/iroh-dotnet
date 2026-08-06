@@ -17,8 +17,8 @@
     <Company>Virsimo</Company>
     <Product>Virsimo.Iroh</Product>
     <Copyright>Copyright (c) 2026 Fredrik Karlsson. All rights reserved.</Copyright>
-    <PackageProjectUrl>https://github.com/fredriksknese/Virsimo.Iroh</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/fredriksknese/Virsimo.Iroh</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/fredriksknese/iroh-dotnet</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/fredriksknese/iroh-dotnet</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
