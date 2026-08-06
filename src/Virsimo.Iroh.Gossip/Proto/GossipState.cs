@@ -90,6 +90,10 @@ public abstract record GossipAction
 /// Keeping this free of I/O is what makes it testable: the multi-node simulation in the tests runs
 /// hundreds of nodes deterministically, which is not something you can do against real sockets.
 /// </para>
+/// <para>
+/// One instance is not safe to use from several threads at once. Callers driving it from real
+/// connections must serialise their calls; <see cref="Gossip"/> does that per topic.
+/// </para>
 /// </remarks>
 public sealed class GossipState
 {

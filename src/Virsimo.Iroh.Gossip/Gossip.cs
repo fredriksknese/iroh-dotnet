@@ -109,7 +109,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
         if (peers.Count > 0)
         {
             state.SetBootstrap(peers);
-            ApplyAsync(state, state.Protocol.Join(peers), _shutdown.Token).Forget(_logger);
+            ApplyAsync(state, state.Step(p => p.Join(peers)), _shutdown.Token).Forget(_logger);
         }
 
         return new GossipTopic(this, state);
@@ -128,7 +128,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
     internal async Task BroadcastAsync(TopicState topic, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
-        var actions = topic.Protocol.Broadcast(payload);
+        var actions = topic.Step(p => p.Broadcast(payload));
         await ApplyAsync(topic, actions, cancellationToken).ConfigureAwait(false);
     }
 
@@ -309,7 +309,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
                     continue;
                 }
 
-                var actions = topic.Protocol.Handle(link.Peer, message);
+                var actions = topic.Step(p => p.Handle(link.Peer, message));
                 await ApplyAsync(topic, actions, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -350,7 +350,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         foreach (var topic in _topics.Values)
         {
-            var actions = topic.Protocol.PeerDisconnected(link.Peer);
+            var actions = topic.Step(p => p.PeerDisconnected(link.Peer));
             await ApplyAsync(topic, actions, CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -362,7 +362,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         foreach (var topic in _topics.Values)
         {
-            var actions = topic.Protocol.PeerDisconnected(peer);
+            var actions = topic.Step(p => p.PeerDisconnected(peer));
             await ApplyAsync(topic, actions, CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -393,20 +393,20 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
                     // A bootstrap join that failed — a dial that timed out under load, a peer that
                     // was not up yet — used to leave this node alone on the topic forever, because
                     // nothing ever tried again.
-                    if (topic.Protocol.ActiveView.Count == 0 && topic.Bootstrap.Count > 0)
+                    if (topic.NeighborCount == 0 && topic.Bootstrap.Count > 0)
                     {
                         foreach (var peer in topic.Bootstrap)
                         {
                             _unreachable.TryRemove(peer, out _);
                         }
 
-                        await ApplyAsync(topic, topic.Protocol.Join(topic.Bootstrap), cancellationToken)
+                        await ApplyAsync(topic, topic.Step(p => p.Join(topic.Bootstrap)), cancellationToken)
                             .ConfigureAwait(false);
                     }
 
                     // A view that is short of peers is topped up from the reserve, so a promotion
                     // that did not land is retried rather than leaving the overlay thinner.
-                    var topUp = topic.Protocol.TopUpActiveView();
+                    var topUp = topic.Step(p => p.TopUpActiveView());
                     if (topUp.Count > 0)
                     {
                         foreach (var action in topUp.OfType<GossipAction.Send>())
@@ -419,7 +419,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
                     if (sinceShuffle >= _options.ShuffleInterval)
                     {
-                        await ApplyAsync(topic, topic.Protocol.Shuffle(), cancellationToken).ConfigureAwait(false);
+                        await ApplyAsync(topic, topic.Step(p => p.Shuffle()), cancellationToken).ConfigureAwait(false);
                     }
                 }
 
@@ -475,6 +475,21 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
     /// <summary>One subscribed topic.</summary>
     internal sealed class TopicState(TopicId topic, GossipState protocol, GossipOptions options)
     {
+        /// <summary>
+        /// Guards the <see cref="GossipState"/>, which is a single-threaded state machine built out
+        /// of plain <see cref="HashSet{T}"/> views.
+        /// </summary>
+        /// <remarks>
+        /// Every link has its own receive loop, so a node that two peers join at once runs two
+        /// <see cref="GossipState.Handle"/> calls concurrently — plus the maintenance timer and the
+        /// application's own broadcasts. Concurrent <c>HashSet</c> inserts do not merely lose an
+        /// entry: they can leave a cyclic bucket chain, after which every lookup of the affected
+        /// peer throws for the lifetime of the process. The gossip layer reads that as a dead link,
+        /// drops the peer, and the peer immediately reconnects into the same throw — a livelock that
+        /// no membership logic can recover from, because nothing about the membership is wrong.
+        /// </remarks>
+        private readonly Lock _gate = new();
+
         private readonly Channel<GossipEvent> _events = Channel.CreateBounded<GossipEvent>(
             new BoundedChannelOptions(options.EventQueueCapacity)
             {
@@ -484,10 +499,49 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
 
         public TopicId Topic { get; } = topic;
 
-        public GossipState Protocol { get; } = protocol;
-
         /// <summary>Peers to fall back on when this node has no neighbours.</summary>
         public IReadOnlyList<EndpointId> Bootstrap { get; private set; } = [];
+
+        /// <summary>The active view, copied out so callers never enumerate the live set.</summary>
+        public IReadOnlyCollection<EndpointId> Neighbors
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return protocol.ActiveView.ToArray();
+                }
+            }
+        }
+
+        /// <summary>How many peers are in the active view.</summary>
+        public int NeighborCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return protocol.ActiveView.Count;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Runs one protocol step under the topic's lock and returns what it wants done.
+        /// </summary>
+        /// <remarks>
+        /// The actions are returned rather than applied here on purpose: applying them dials peers
+        /// and writes to sockets, and holding the lock across that would put every link in the node
+        /// behind the slowest one — and deadlock outright the moment a send handled a failure by
+        /// asking the protocol what to do next.
+        /// </remarks>
+        public IReadOnlyList<GossipAction> Step(Func<GossipState, IReadOnlyList<GossipAction>> step)
+        {
+            lock (_gate)
+            {
+                return step(protocol);
+            }
+        }
 
         public void SetBootstrap(IReadOnlyList<EndpointId> peers) => Bootstrap = peers;
 
@@ -609,7 +663,8 @@ public sealed class GossipTopic
     public TopicId Topic => _state.Topic;
 
     /// <summary>Peers this node exchanges messages with directly on this topic.</summary>
-    public IReadOnlyCollection<EndpointId> Neighbors => _state.Protocol.ActiveView;
+    /// <remarks>A snapshot: the overlay keeps changing underneath while you read it.</remarks>
+    public IReadOnlyCollection<EndpointId> Neighbors => _state.Neighbors;
 
     /// <summary>Broadcasts a payload to everyone on the topic.</summary>
     public Task BroadcastAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default) =>

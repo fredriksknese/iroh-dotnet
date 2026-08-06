@@ -308,10 +308,9 @@ public class GossipNetworkTests
                 await Task.Delay(50, TestContext.Current.CancellationToken);
             }
 
-            // Known defect: this fails perhaps a third of the time, with the bootstrap node holding
-            // one of the two joiners while the missing joiner still believes it is connected. See
-            // docs/wire-compatibility.md. The message dumps both sides' views, because which peer
-            // is missing and what it thinks is what identifies the race.
+            // Two joiners arriving at once used to be handled on two link loops at the same time,
+            // corrupting the bootstrap node's active view; the message dumps every node's view
+            // because which peer is missing and what it thinks is what identifies such a race.
             Assert.True(
                 a.Neighbors.Count == 2,
                 $"the bootstrap node adopted {a.Neighbors.Count} of 2 joiners: " +
