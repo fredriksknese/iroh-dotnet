@@ -7,7 +7,8 @@ namespace Virsimo.Iroh.Relay;
 public static class RelayEndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps the relay's websocket endpoint and its address-probe endpoint.
+    /// Maps the relay's relaying endpoint and its latency-probe endpoint, on the paths iroh's
+    /// client dials: <c>/relay</c> and <c>/ping</c>.
     /// </summary>
     /// <remarks>
     /// Call <see cref="WebSocketMiddlewareExtensions.UseWebSockets(IApplicationBuilder)"/> first.
@@ -17,7 +18,7 @@ public static class RelayEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(server);
 
-        endpoints.Map(RelayProtocol.RelayPath, server.HandleAsync);
+        endpoints.MapGet(RelayProtocol.RelayPath, server.HandleAsync);
         endpoints.MapGet(RelayProtocol.ProbePath, RelayServer.HandleProbeAsync);
 
         return endpoints;

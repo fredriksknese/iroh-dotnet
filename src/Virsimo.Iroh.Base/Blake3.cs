@@ -193,6 +193,16 @@ public static class Blake3
     public static uint[] HashSubtree(ReadOnlySpan<byte> input, ulong chunkIndex, bool isRoot) =>
         HashSubtree(input, chunkIndex, isRoot, Iv[..8], 0);
 
+    /// <summary>
+    /// The chaining value of a subtree, in the 32-byte form a tree node carries on the wire.
+    /// </summary>
+    public static byte[] SubtreeHash(ReadOnlySpan<byte> input, ulong chunkIndex, bool isRoot)
+    {
+        var result = new byte[HashSize];
+        WriteWords(HashSubtree(input, chunkIndex, isRoot), result);
+        return result;
+    }
+
     /// <summary>The chaining value of a subtree under a given key and mode flags.</summary>
     public static uint[] HashSubtree(
         ReadOnlySpan<byte> input,

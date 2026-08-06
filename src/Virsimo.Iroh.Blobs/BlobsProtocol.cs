@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Virsimo.Iroh.Base;
 using Virsimo.Iroh.Base.Coding;
+using Virsimo.Iroh.Blobs.Protocol;
 using Virsimo.Iroh.Net;
 using Virsimo.Iroh.Net.Protocol;
 using Microsoft.Extensions.Logging;
@@ -46,18 +47,25 @@ public sealed class MemoryBlobStore : IBlobStore
 
 /// <summary>Serves blobs to peers that ask for them by hash.</summary>
 /// <remarks>
-/// The request is a hash; the response is a BLAKE3 verified stream, so the requester validates
-/// every byte against the hash it asked for and never has to trust the provider.
+/// <para>
+/// The exchange is iroh's. A requester opens a stream, writes a <see cref="BlobsGetRequest"/> and
+/// closes its send side — the request has no length prefix, it simply runs to the end of the stream.
+/// The provider answers with one bao response per blob the request selects something from, each an
+/// 8-byte little-endian length followed by the tree walk, and then closes its own side.
+/// </para>
+/// <para>
+/// There is no "not found" message. A provider that cannot serve a blob ends the stream where that
+/// blob's length header would have been, which is what a requester reads as an absence.
+/// </para>
+/// <para>
+/// Everything is verified against the hash that was asked for, so a requester never has to trust a
+/// provider — which is what lets one blob be fetched from several of them at once.
+/// </para>
 /// </remarks>
 public sealed class BlobsProtocol : IProtocolHandler
 {
     /// <summary>The ALPN this protocol negotiates.</summary>
-    public const string Alpn = "irohnet/blobs/0";
-
-    private const byte RequestGet = 1;
-    private const byte ResponseFound = 1;
-    private const byte ResponseNotFound = 2;
-    private const byte ResponseComplete = 3;
+    public const string Alpn = "/iroh-bytes/4";
 
     private readonly IBlobStore _store;
     private readonly ILogger _logger;
@@ -80,69 +88,98 @@ public sealed class BlobsProtocol : IProtocolHandler
 
         await using var stream = await connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
 
-        var header = new byte[2 + Hash.Size];
-        await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
+        var request = BlobsGetRequest.Decode(
+            await ReadRequestAsync(stream, cancellationToken).ConfigureAwait(false));
 
-        if (header[0] != RequestGet)
+        HashSeq? sequence = null;
+        var served = 0;
+
+        foreach (var (offset, ranges) in request.Ranges.NonEmpty())
         {
-            throw new IrohProtocolException($"Unknown blob request type {header[0]}.");
+            if (!TryResolve(request.Hash, offset, ref sequence, out var hash))
+            {
+                break;
+            }
+
+            if (!_store.TryGet(hash, out var data))
+            {
+                _logger.LogDebug("{Peer} asked for {Hash}, which we do not have.", connection.RemoteEndpointId, hash);
+                break;
+            }
+
+            await stream.WriteAsync(VerifiedStream.Encode(data.Span, ranges), cancellationToken)
+                .ConfigureAwait(false);
+
+            served++;
         }
 
-        var hash = new Hash(header.AsSpan(1, Hash.Size));
-        var range = ChunkRange.All;
-
-        if (header[^1] == 1)
-        {
-            var bounds = new byte[16];
-            await stream.ReadExactlyAsync(bounds, cancellationToken).ConfigureAwait(false);
-            range = new ChunkRange(
-                System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bounds),
-                System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bounds.AsSpan(8)));
-        }
-
-        if (!_store.TryGet(hash, out var data))
-        {
-            _logger.LogDebug("{Peer} asked for {Hash}, which we do not have.", connection.RemoteEndpointId, hash);
-            await stream.WriteAsync(new byte[] { ResponseNotFound }, cancellationToken).ConfigureAwait(false);
-            stream.CompleteWrites();
-            await WaitForCompletionAsync(stream, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        await stream.WriteAsync(new byte[] { ResponseFound }, cancellationToken).ConfigureAwait(false);
-
-        var encoded = range.IsAll
-            ? VerifiedStream.Encode(data.Span)
-            : VerifiedStream.EncodeRange(data.Span, range);
-
-        await stream.WriteAsync(encoded, cancellationToken).ConfigureAwait(false);
+        // Ending the stream is the whole of the "that is all" signal, and it is also what tells a
+        // requester that a blob is missing, so it has to happen on every path out of here.
         stream.CompleteWrites();
 
-        // Wait for the requester to say it has everything. Returning as soon as the last write is
-        // queued lets the router dispose the connection with packets still in flight, which the
-        // requester sees as an abort rather than a finished transfer.
-        await WaitForCompletionAsync(stream, cancellationToken).ConfigureAwait(false);
-
-        _logger.LogDebug("Served {Bytes} bytes of {Hash} to {Peer}.", data.Length, hash, connection.RemoteEndpointId);
+        _logger.LogDebug("Served {Count} blobs under {Hash} to {Peer}.", served, request.Hash, connection.RemoteEndpointId);
     }
 
     /// <summary>
-    /// Waits for the requester to close its side of the stream, which it does once it has the
-    /// whole blob.
+    /// Finds the hash a request offset names: zero is the request's own hash, and anything beyond
+    /// that is an entry in the hash sequence that hash stands for.
     /// </summary>
-    private static async Task WaitForCompletionAsync(Stream stream, CancellationToken cancellationToken)
+    /// <remarks>
+    /// Like iroh, this assumes a hash sequence small enough to hold in memory and complete enough to
+    /// index — a request for a child of a sequence we only hold part of stops the response early
+    /// rather than serving the wrong blob.
+    /// </remarks>
+    private bool TryResolve(Hash root, ulong offset, ref HashSeq? sequence, out Hash hash)
     {
-        try
+        if (offset == 0)
         {
-            var acknowledgement = new byte[1];
-            while (await stream.ReadAsync(acknowledgement, cancellationToken).ConfigureAwait(false) > 0)
+            hash = root;
+            return true;
+        }
+
+        if (sequence is null)
+        {
+            if (!_store.TryGet(root, out var raw) || !HashSeq.TryDecode(raw.Span, out sequence))
             {
+                hash = default;
+                return false;
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+
+        if (offset - 1 >= (ulong)sequence!.Count)
         {
-            // The requester going away mid-transfer is normal and not worth surfacing.
+            hash = default;
+            return false;
         }
+
+        hash = sequence[(int)(offset - 1)];
+        return true;
+    }
+
+    /// <summary>Reads a request, which runs to the end of the requester's half of the stream.</summary>
+    private static async Task<byte[]> ReadRequestAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var buffer = new MemoryStream();
+        var window = new byte[4096];
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(window, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (buffer.Length + read > BlobsGetRequest.MaxMessageSize)
+            {
+                throw new IrohProtocolException(
+                    $"A blob request longer than {BlobsGetRequest.MaxMessageSize} bytes is too large.");
+            }
+
+            buffer.Write(window, 0, read);
+        }
+
+        return buffer.ToArray();
     }
 
     /// <summary>
@@ -153,12 +190,10 @@ public sealed class BlobsProtocol : IProtocolHandler
         Hash hash,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
-
-        var result = await GetRangeAsync(connection, hash, ChunkRange.All, cancellationToken)
+        var blobs = await GetAsync(connection, BlobsGetRequest.Blob(hash), cancellationToken)
             .ConfigureAwait(false);
 
-        return result.Data;
+        return blobs[0];
     }
 
     /// <summary>
@@ -170,51 +205,86 @@ public sealed class BlobsProtocol : IProtocolHandler
         ChunkRange range,
         CancellationToken cancellationToken = default)
     {
+        var blobs = await GetAsync(
+                connection,
+                BlobsGetRequest.Range(hash, range.ToChunkRanges()),
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return new VerifiedRange(blobs[0], blobs[0].Length, range);
+    }
+
+    /// <summary>
+    /// Sends <paramref name="request"/> and reads the response, one buffer per blob the request
+    /// selects something from, in the order the request names them.
+    /// </summary>
+    /// <remarks>
+    /// A buffer is always the full length of its blob; for a partial request only the selected parts
+    /// are filled in, and the rest is zero.
+    /// </remarks>
+    /// <exception cref="BlobNotFoundException">The provider stopped before sending a blob.</exception>
+    public static async Task<IReadOnlyList<byte[]>> GetAsync(
+        Connection connection,
+        BlobsGetRequest request,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(request);
 
         await using var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var request = new byte[2 + Hash.Size + (range.IsAll ? 0 : 16)];
-        request[0] = RequestGet;
-        hash.Span.CopyTo(request.AsSpan(1));
-        request[1 + Hash.Size] = (byte)(range.IsAll ? 0 : 1);
-
-        if (!range.IsAll)
-        {
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(
-                request.AsSpan(2 + Hash.Size), range.Start);
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(
-                request.AsSpan(10 + Hash.Size), range.End);
-        }
-
-        // The send side stays open until the blob has been received, so the provider knows when it
-        // is safe to close.
-        await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-        var status = new byte[1];
-        await stream.ReadExactlyAsync(status, cancellationToken).ConfigureAwait(false);
-
-        if (status[0] == ResponseNotFound)
-        {
-            stream.CompleteWrites();
-            throw new BlobNotFoundException(hash, connection.RemoteEndpointId);
-        }
-
-        if (status[0] != ResponseFound)
-        {
-            stream.CompleteWrites();
-            throw new IrohProtocolException($"Unexpected blob response status {status[0]}.");
-        }
-
-        var blob = await VerifiedStream.DecodeRangeAsync(stream, hash, range, cancellationToken)
-            .ConfigureAwait(false);
-
-        await stream.WriteAsync(new byte[] { ResponseComplete }, cancellationToken).ConfigureAwait(false);
+        // The provider reads the request to the end of the stream, so the send side closes now
+        // rather than when the transfer is done. There is nothing left to say from this side.
+        await stream.WriteAsync(request.Encode(), cancellationToken).ConfigureAwait(false);
         stream.CompleteWrites();
 
-        return blob;
+        var blobs = new List<byte[]>();
+        HashSeq? sequence = null;
+
+        foreach (var (offset, ranges) in request.Ranges.NonEmpty())
+        {
+            Hash hash;
+
+            if (offset == 0)
+            {
+                hash = request.Hash;
+            }
+            else
+            {
+                sequence ??= blobs.Count > 0
+                    ? HashSeq.Decode(blobs[0])
+                    : throw new IrohProtocolException(
+                        "A request for the children of a hash sequence has to ask for the sequence itself too.");
+
+                if (offset - 1 >= (ulong)sequence.Count)
+                {
+                    break;
+                }
+
+                hash = sequence[(int)(offset - 1)];
+            }
+
+            var length = await VerifiedStream.ReadLengthAsync(stream, cancellationToken).ConfigureAwait(false);
+            if (length is null)
+            {
+                throw new BlobNotFoundException(hash, connection.RemoteEndpointId);
+            }
+
+            blobs.Add(await VerifiedStream
+                .DecodeBodyAsync(stream, hash, length.Value, ranges, cancellationToken)
+                .ConfigureAwait(false));
+        }
+
+        // The response ends where the request said it would. Anything after it means the two sides
+        // disagree about the format, which is worth saying out loud rather than discarding.
+        var trailing = new byte[1];
+        if (await stream.ReadAsync(trailing, cancellationToken).ConfigureAwait(false) > 0)
+        {
+            throw new IrohProtocolException("The provider sent more than the request asked for.");
+        }
+
+        return blobs;
     }
 
     /// <summary>Dials <paramref name="address"/> and fetches one blob.</summary>

@@ -125,8 +125,8 @@ says whether it is up, and `WaitOnlineAsync` waits for it. The relay only ever s
 QUIC connection it carries is end-to-end encrypted between the endpoints, and it upgrades itself to
 a direct path when one can be found.
 
-A relay server is included, but it speaks this repo's own protocol rather than iroh's, so the
-transport cannot use it yet — see [wire compatibility](docs/wire-compatibility.md).
+A relay server is included, and it speaks iroh's relay protocol, so an iroh endpoint — this one or
+a Rust one — can use it.
 
 ```
 dotnet run --project tools/Virsimo.Iroh.RelayServer -- --urls http://0.0.0.0:8080
@@ -157,9 +157,14 @@ The addressing layer is compatible in its own right, checked against iroh's publ
 
 So a ticket produced here can be pasted into a Rust iroh tool, and the other way round.
 
-**Not yet compatible:** the blobs and gossip protocols, and the relay server included here.
-[`docs/wire-compatibility.md`](docs/wire-compatibility.md) has the layer-by-layer ledger and what
-each remaining piece needs.
+The protocols on top are iroh's too: blobs over `/iroh-bytes/4` with bao verified streaming at
+iroh's 16 KiB chunk group size, gossip over `/iroh-gossip/1`, and a relay server a Rust endpoint can
+use. Each is checked against the Rust source and, where upstream publishes them, its own byte
+vectors.
+
+What has *not* been done is pointing a running Rust iroh at this one. Treat the wire formats as
+verified and end-to-end interop as untested until someone does.
+[`docs/wire-compatibility.md`](docs/wire-compatibility.md) has the layer-by-layer ledger.
 
 ## Design notes
 

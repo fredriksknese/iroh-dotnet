@@ -73,6 +73,88 @@ public sealed class ChunkRanges : IEquatable<ChunkRanges>
         return new([.. boundaries]);
     }
 
+    /// <summary>
+    /// Adapts the selection to a blob of <paramref name="size"/> bytes, which is what both sides of
+    /// a transfer do before they walk the tree.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Anything selected past the end of the blob is read as a request for the last chunk. That is
+    /// what makes a size proof possible: a requester that does not know how long a blob is asks for
+    /// chunk <see cref="ulong.MaxValue"/> and gets back the last chunk with the tree nodes above it,
+    /// which together commit to the length.
+    /// </para>
+    /// <para>
+    /// It also canonicalizes: a selection that happens to end exactly at the end of the blob becomes
+    /// an open run, so it compares equal to "everything". Whether a subtree is fully selected decides
+    /// whether its parent node goes on the wire, so an encoder and a decoder that disagreed about
+    /// that would disagree about the byte stream.
+    /// </para>
+    /// </remarks>
+    public ChunkRanges TruncateTo(long size)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(size);
+
+        var chunks = (ulong)((size + Blake3.ChunkSize - 1) / Blake3.ChunkSize);
+        var lastChunk = chunks == 0 ? 0 : chunks - 1;
+        var keep = TruncatedLength(lastChunk);
+
+        return keep == _boundaries.Length ? this : new ChunkRanges(_boundaries[..keep]);
+    }
+
+    /// <summary>
+    /// Splits the selection into the part that applies to a subtree covering
+    /// <c>[startChunk, middleChunk)</c> and the part that applies to its sibling.
+    /// </summary>
+    /// <remarks>
+    /// Each half comes back renormalized, so a half that covers the whole of its subtree is
+    /// <see cref="All"/> however it was written down. Without that, "all of this subtree" expressed
+    /// as an explicit interval would take a different path through the encoder than the same set
+    /// expressed as an open run.
+    /// </remarks>
+    public (ChunkRanges Left, ChunkRanges Right) SplitAt(ulong startChunk, ulong middleChunk)
+    {
+        var (found, index) = Search(middleChunk);
+
+        // An odd index sits inside a selected run, so the right half has to keep the boundary that
+        // opened it — or drop it, when the run ends exactly at the split.
+        var rightFrom = (index & 1) == 0
+            ? index
+            : found
+                ? Math.Min(index + 1, _boundaries.Length)
+                : index - 1;
+
+        var left = _boundaries[..index];
+        var right = _boundaries[rightFrom..];
+
+        return (
+            left is [var first] && first <= startChunk ? All : new ChunkRanges(left),
+            right is [var second] && second <= middleChunk ? All : new ChunkRanges(right));
+    }
+
+    private int TruncatedLength(ulong lastChunk)
+    {
+        var (found, index) = Search(lastChunk);
+
+        if (found)
+        {
+            // As a start boundary the last chunk stays and everything after it goes. As an end
+            // boundary it goes too, unless there is nothing behind it — dropping it reopens the run
+            // so that it reaches the end of the blob.
+            return (index & 1) == 0 || _boundaries.Length == index + 1 ? index + 1 : index;
+        }
+
+        // An even insertion point would start a run beyond the blob, which selects nothing. Keeping
+        // one boundary past the last chunk is what leaves the run before it open.
+        return (index & 1) == 0 && _boundaries.Length != index ? index + 1 : index;
+    }
+
+    private (bool Found, int Index) Search(ulong boundary)
+    {
+        var index = Array.BinarySearch(_boundaries, boundary);
+        return index >= 0 ? (true, index) : (false, ~index);
+    }
+
     /// <summary>Writes the delta-encoded boundaries.</summary>
     public void Write(PostcardWriter writer)
     {
@@ -226,6 +308,45 @@ public sealed class ChunkRangesSeq : IEquatable<ChunkRangesSeq>
             }
 
             return result;
+        }
+    }
+
+    /// <summary>
+    /// The blobs this selects something from, in order, paired with what it selects from each.
+    /// </summary>
+    /// <remarks>
+    /// This is the order a response arrives in, so a requester and a provider walk it in step. It is
+    /// deliberately open-ended: a sequence whose last entry selects something applies that entry to
+    /// every blob after it, so the caller stops when the hashes run out rather than when this does.
+    /// </remarks>
+    public IEnumerable<(ulong Offset, ChunkRanges Ranges)> NonEmpty()
+    {
+        if (_entries.Length == 0)
+        {
+            yield break;
+        }
+
+        var last = _entries[^1].Offset;
+
+        for (ulong offset = 0; ; offset++)
+        {
+            var ranges = this[offset];
+
+            if (!ranges.IsEmpty)
+            {
+                yield return (offset, ranges);
+            }
+            else if (offset >= last)
+            {
+                // Past the final entry with nothing selected, so nothing will ever be selected
+                // again. Stopping here is what makes a closing empty entry terminate a request.
+                yield break;
+            }
+
+            if (offset == ulong.MaxValue)
+            {
+                yield break;
+            }
         }
     }
 

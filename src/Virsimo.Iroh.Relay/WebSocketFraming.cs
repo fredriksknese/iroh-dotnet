@@ -14,7 +14,7 @@ namespace Virsimo.Iroh.Relay;
 /// </remarks>
 internal static class WebSocketFraming
 {
-    private const int MaxFrameSize = RelayProtocol.MaxPacketSize + 1024;
+    private const int MaxFrameSize = RelayProtocol.MaxFrameSize;
 
     public static async ValueTask SendAsync(
         WebSocket socket,

@@ -1,5 +1,6 @@
 using System.Net;
 using Virsimo.Iroh.Base;
+using Virsimo.Iroh.Blobs.Protocol;
 using Virsimo.Iroh.Net;
 using Virsimo.Iroh.Net.Protocol;
 using Xunit;
@@ -72,11 +73,16 @@ public class VerifiedStreamTests
     }
 
     [Theory]
+    // The sizes where the tree changes shape: nothing, part of a chunk, a chunk, more than a chunk,
+    // exactly a chunk group, one byte past one, and a blob deep enough to have several levels.
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(1024)]
     [InlineData(1025)]
     [InlineData(4096)]
+    [InlineData(16_384)]
+    [InlineData(16_385)]
+    [InlineData(32_768)]
     [InlineData(70_000)]
     public async Task RoundTripsAtEverySignificantSize(int length)
     {
@@ -94,7 +100,7 @@ public class VerifiedStreamTests
     {
         // The whole point of verified streaming: a provider cannot substitute content for a hash
         // you asked for, no matter where in the blob it cheats.
-        var data = Data(8192);
+        var data = Data(100_000);
         var hash = Hash.Of(data);
         var encoded = VerifiedStream.Encode(data);
 
@@ -111,7 +117,8 @@ public class VerifiedStreamTests
     [Fact]
     public async Task ATamperedTreeNodeIsRejected()
     {
-        var data = Data(4096);
+        // Two chunk groups, which is the smallest blob that has a node above the leaves at all.
+        var data = Data(32_768);
         var hash = Hash.Of(data);
         var encoded = VerifiedStream.Encode(data);
 
@@ -119,7 +126,10 @@ public class VerifiedStreamTests
         encoded[8] ^= 0xff;
 
         using var stream = new MemoryStream(encoded);
-        await Assert.ThrowsAsync<IrohProtocolException>(() => VerifiedStream.DecodeAsync(stream, hash, Ct));
+        var failure = await Assert.ThrowsAsync<IrohProtocolException>(
+            () => VerifiedStream.DecodeAsync(stream, hash, Ct));
+
+        Assert.Contains("tree node", failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -149,6 +159,14 @@ public class BlobTransferTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
+    public void SpeaksIrohsAlpn()
+    {
+        // Not cosmetic. This says the payload behind it is iroh's too, and a Rust peer will take it
+        // at its word rather than failing at the handshake.
+        Assert.Equal("/iroh-bytes/4", BlobsProtocol.Alpn);
+    }
+
+    [Fact]
     public async Task ABlobTransfersBetweenTwoEndpoints()
     {
         var store = new MemoryBlobStore();
@@ -176,6 +194,40 @@ public class BlobTransferTests
 
         Assert.Equal(payload, fetched);
         Assert.Equal(hash, Hash.Of(fetched));
+    }
+
+    [Fact]
+    public async Task OneRequestFetchesASequenceAndEverythingInIt()
+    {
+        // What the sequence form of a request is for: the provider walks from the sequence blob into
+        // its members without another round trip, and the requester learns the member hashes from
+        // the sequence it has just verified.
+        var store = new MemoryBlobStore();
+        ReadOnlyMemory<byte>[] members = ["first"u8.ToArray(), "second"u8.ToArray(), "third"u8.ToArray()];
+        var sequenceHash = HashSeq.Store(store, members);
+
+        var providerOptions = new EndpointOptions { BindAddress = new IPEndPoint(IPAddress.Loopback, 0) };
+        providerOptions.Alpns.Add(BlobsProtocol.Alpn);
+
+        await using var provider = await Endpoint.BindAsync(providerOptions, Ct);
+        await using var router = Router.Create(provider)
+            .Accept(BlobsProtocol.Alpn, new BlobsProtocol(store))
+            .Spawn();
+
+        await using var fetcher = await Endpoint.BindAsync(
+            new EndpointOptions { BindAddress = new IPEndPoint(IPAddress.Loopback, 0) },
+            Ct);
+
+        var address = new EndpointAddr(
+            provider.EndpointId,
+            [new IPEndPoint(IPAddress.Loopback, provider.Address.DirectAddresses[0].Port)]);
+
+        await using var connection = await fetcher.ConnectAsync(address, BlobsProtocol.Alpn, Ct);
+        var blobs = await BlobsProtocol.GetAsync(connection, BlobsGetRequest.All(sequenceHash), Ct);
+
+        Assert.Equal(4, blobs.Count);
+        Assert.Equal(new HashSeq(members.Select(m => Hash.Of(m.Span))).Encode(), blobs[0]);
+        Assert.Equal(members.Select(m => m.ToArray()), blobs.Skip(1));
     }
 
     [Fact]

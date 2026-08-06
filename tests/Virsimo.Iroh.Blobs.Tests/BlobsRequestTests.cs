@@ -97,6 +97,63 @@ public class BlobsRequestTests
         Assert.True(ChunkRangesSeq.Root[99].IsEmpty);
     }
 
+    [Theory]
+    // bao-tree's own worked examples for `truncate_ranges`, from the doc comment on it, for a blob
+    // of seven chunks. Both sides of a transfer do this before walking the tree, so a disagreement
+    // here is a disagreement about the byte stream.
+    [InlineData("0,6", "0,6")]        // ends before the last chunk, so it is left alone
+    [InlineData("0,7", "0")]          // ends at the end of the blob, so it becomes "everything"
+    [InlineData("0,10,11,12", "0")]   // reaches past the end, so it becomes "everything"
+    [InlineData("0,6,7,10", "0")]     // the hole before the last chunk is filled in
+    [InlineData("3,6,7,10", "3")]     // and again, without the run having started at zero
+    [InlineData("0,5,7,10", "0,5,7")] // chunk 5 stays out, but the tail opens up
+    public void SelectionsPastTheEndOfABlobAskForItsLastChunk(string boundaries, string expected)
+    {
+        var ranges = ChunkRanges.FromBoundaries([.. boundaries.Split(',').Select(ulong.Parse)]);
+
+        var truncated = ranges.TruncateTo(7 * 1024);
+
+        Assert.Equal(expected, string.Join(",", truncated.Boundaries));
+    }
+
+    [Fact]
+    public void AskingForTheLastChunkOfAnUnknownLengthLandsOnIt()
+    {
+        // How a size proof is asked for: a boundary no blob can reach, which truncation turns into
+        // the last chunk of whatever length the provider turns out to have.
+        var truncated = ChunkRanges.LastChunk.TruncateTo(100_000);
+
+        Assert.Equal([ulong.MaxValue], truncated.Boundaries);
+    }
+
+    [Fact]
+    public void ASubtreeCoveredInFullComesBackAsEverything()
+    {
+        // Renormalizing is what makes "chunks 16 onwards" and "everything" the same question once
+        // the walk has descended into the subtree that starts at chunk 16 — and whether a subtree is
+        // covered in full is what decides if its parent node goes on the wire.
+        var (left, right) = ChunkRanges.Chunks(16, 32).TruncateTo(32 * 1024).SplitAt(0, 16);
+
+        Assert.True(left.IsEmpty);
+        Assert.True(right.IsAll);
+    }
+
+    [Fact]
+    public void OnlyBlobsWithSomethingSelectedAreAnswered()
+    {
+        Assert.Equal([(0ul, ChunkRanges.All)], ChunkRangesSeq.Root.NonEmpty());
+
+        // An open-ended sequence never stops on its own; the provider stops when the hashes run out.
+        Assert.Equal(
+            [(0ul, ChunkRanges.All), (1ul, ChunkRanges.All), (2ul, ChunkRanges.All)],
+            ChunkRangesSeq.All.NonEmpty().Take(3));
+
+        // Blob 1 is skipped rather than answered with nothing.
+        var sparse = ChunkRangesSeq.FromRanges([ChunkRanges.All, ChunkRanges.Empty, ChunkRanges.Chunks(2, 3)]);
+
+        Assert.Equal([(0ul, ChunkRanges.All), (2ul, ChunkRanges.Chunks(2, 3))], sparse.NonEmpty());
+    }
+
     [Fact]
     public void MalformedRequestsAreRejected()
     {

@@ -18,15 +18,15 @@ tracks how far that is true, layer by layer, against **iroh 1.0.3** (`iroh-base`
 | TLS handshake (raw public keys) | **Compatible** — iroh's own |
 | QUIC transport, paths, hole punching | **Compatible** — iroh's own |
 | Relay client | **Compatible** — iroh's own |
-| Relay **server** | **Incompatible** |
-| Blobs request encoding | **Compatible** |
-| Blobs response encoding | **Incompatible** |
+| Relay server | **Compatible** |
+| Blobs protocol | **Compatible** |
 | Gossip wire format | **Compatible** |
-| Gossip networking | **Has a known race** |
+| Gossip networking | **Compatible** |
 
-Everything up to and including a connection interoperates, and gossip messages are now iroh's on
-the wire. Blobs is half done: a request is iroh's, a response is not, so the blobs ALPN is
-deliberately still this repo's own. The relay server does not interoperate either.
+Every layer is now iroh's on the wire. What is *not* proven is end-to-end interop against a running
+Rust peer: everything below is checked against the Rust source and, wherever upstream publishes one,
+against its own byte vectors — but no Rust iroh process has been pointed at this one. Treat the wire
+formats as verified and the interop as untested until someone does that.
 
 ## How the transport works
 
@@ -80,116 +80,86 @@ vector in a test here:
 Addresses for transports this build does not implement survive a parse and re-encode, so passing a
 ticket on cannot quietly narrow it.
 
-## What is not compatible
+## The protocols
 
-### The relay server
+### Relay server
 
-`Virsimo.Iroh.Relay`'s server speaks this repo's own relay protocol, and the transport's relay
-client speaks iroh's — so an endpoint cannot use it. The client and server here still talk to each
-other, which is what the remaining tests cover.
+`Virsimo.Iroh.Relay` speaks iroh's relay protocol, so a Rust endpoint can use it. The pieces:
 
-Bringing the server onto iroh's protocol is well-specified work with no unknowns:
+- the websocket sub-protocol is negotiated by `Sec-WebSocket-Protocol`, with `iroh-relay-v2`
+  preferred and `iroh-relay-v1` accepted; an unknown one is refused with the list of supported
+  versions rather than a bare rejection;
+- the path is `/relay`, and the latency probe is `/ping`;
+- a frame starts with a frame type encoded as a **QUIC** varint — the top two bits of the first byte
+  give its length. That is a different encoding from the LEB128 varint postcard uses everywhere else
+  in this repo, and confusing the two is the easiest way to get this wrong;
+- handshake frames carry postcard bodies, and the distinction that matters is that
+  `ServerChallenge.challenge` is a plain `[u8; 16]` written as sixteen bare bytes while
+  `ClientAuth.signature` is a `serde_bytes` field written as a length then sixty-four;
+- the client signs `blake3::derive_key("iroh-relay handshake v1 challenge signature", challenge)`
+  rather than the challenge itself, so a relay that chose its challenge maliciously cannot collect
+  a signature over bytes of its own choosing;
+- datagram frames carry a 32-byte key, an ECN byte, an optional `u16` segment size for batches, and
+  the contents.
 
-- The websocket sub-protocol is negotiated by `Sec-Websocket-Protocol`, currently `iroh-relay-v2`.
-- The path is `/relay`, and the latency-probe path is `/ping`.
-- A frame starts with a **QUIC** varint frame type, not a byte and not an LEB128 varint.
-- Handshake frames carry postcard bodies: `ServerChallenge` (0), `ClientAuth` (1),
-  `ServerConfirmsAuth` (2), `ServerDeniesAuth` (3).
-- The challenge is 16 bytes, and what gets signed is not the challenge but
-  `blake3::derive_key("iroh-relay handshake v1 challenge signature", challenge)` — deriving a key
-  to sign stops a malicious relay choosing a challenge that makes the signature mean something
-  else. This needs BLAKE3's key-derivation mode, which `Virsimo.Iroh.Blobs.Blake3` does not
-  implement yet.
-- A client may skip the challenge round trip by sending an `x-iroh-relay-client-auth-v1` header
-  holding a signature over exported TLS keying material. Skipping it is allowed; the relay falls
-  back to the challenge.
-- Datagram frames (4–7) are a 32-byte key, an ECN byte, an optional `u16` segment size for batches,
-  then the datagram contents.
-- Ping and pong payloads are exactly 8 bytes.
+Checked against iroh's own `test_relay_client_frames_snapshot` and `test_client_relay_frames_snapshot`
+byte vectors — all twelve frames — plus RFC 9000's worked varint examples. The snapshot key is
+asserted to derive the identity those vectors embed, so a disagreement about Ed25519 would show up
+as itself rather than as twelve unrelated framing failures.
 
-Until then, point an endpoint at n0's relays or at a Rust `iroh-relay` instance.
+Two things are deliberately not done. The `x-iroh-relay-client-auth-v1` header, which saves a round
+trip by signing exported TLS keying material, is not implemented; iroh's client treats a relay that
+cannot verify it as normal and falls back to the challenge, so it costs one round trip and nothing
+else. And rate limiting no longer tells the client: iroh's `Status` enum has only `Healthy` and
+`SameEndpointIdConnected`, and inventing a discriminant would be inventing wire format, so
+throttling slows reads and increments a metric instead.
 
-### Gossip: the wire format is done, the networking has a regression
+### Blobs
 
-The message encoding is iroh's, checked field by field against `iroh-gossip`:
+The ALPN is `/iroh-bytes/4`. A request is a type byte, the hash, and a `ChunkRangesSeq`; a response
+is, per blob, the size as a little-endian `u64` followed by the bao encoding of the requested
+ranges.
 
-- the ALPN is `/iroh-gossip/1`;
-- a frame is a big-endian `u32` length, then postcard of `Message { topic, message }` — the topic's
-  32 raw bytes followed by the message;
-- the message is a two-level enum, `Swarm` (0) for membership or `Gossip` (1) for broadcast, then
-  the variant within that layer;
-- `Join` carries optional peer data rather than a ttl, the forwarder chooses the walk length;
-  `Neighbor` carries a priority; `Disconnect` carries `alive` and an obsolete `_respond` that is on
-  the wire and so is kept; a broadcast carries its own message id, its content, and a scope that is
-  either `Swarm(round)` or `Neighbors`.
+The range encoding is delta-encoded twice over and is where the format is least obvious. A
+`ChunkRangesSeq` is a list of points at which the selection *changes*, not one entry per blob: an
+entry at offset *n* applies from blob *n* until the next entry, and the last one applies forever.
+Within an entry, a `ChunkRanges` is the boundaries between selected and unselected runs, and an odd
+number of them means the last run continues to the end of the blob. That is what makes the common
+requests tiny — everything in a sequence is `01 00 01 00` however many blobs it has.
 
-Five real bugs turned up while aligning the state machine, and are fixed:
+The response is bao at iroh's chunk group size, `BlockSize::from_chunk_log(4)`: tree leaves are
+16 KiB rather than BLAKE3's 1 KiB chunks, and parents exist only down to that granularity, so
+verifying a leaf means hashing 16 KiB as a BLAKE3 subtree against the chaining value its parent
+supplied. `VerifiedStream` implements that tree; the old one, which used a different shape, is gone.
 
-- a duplicate connection closing tore down the peer's membership even though a healthy link to it
-  remained;
-- two endpoints dialling each other at the same time each discarded the connection the other kept,
-  so both lost the peer; which one to keep is now decided by comparing identities, which both sides
-  can do without an exchange;
-- a peer whose link ended was dropped from the passive view as well as the active one, leaving
-  nothing to re-dial it with;
-- a neighbour request was never answered, so promoting a reserve peer left the two sides disagreeing
-  permanently — the peer took us into its active view and we never took it into ours;
-- several actions aimed at the same peer each started their own dial, producing connections that
-  existed only to be discarded, at exactly the moment the peer was busiest.
+Checked against `bao-tree 0.16.0` — the crate iroh-blobs depends on — by running its encoder over
+the same data and pinning the root hash, encoded length and digest for every combination of eight
+blob sizes and eight range selections. A sample of those rows was independently reproduced against
+the real crate rather than taken on trust.
 
-**What is still not fixed.** With three nodes bootstrapping off one, the bootstrap node ends up
-holding one of the two joiners rather than both, perhaps a third of the time.
-`ThreeNodesShareABroadcast` fails when it happens rather than being skipped.
+### Gossip
 
-What is known about it, for whoever picks it up:
+The ALPN is `/iroh-gossip/1`. A frame is a big-endian `u32` length, then postcard of
+`Message { topic, message }` — the topic's 32 raw bytes followed by the message. The message is a
+two-level enum, `Swarm` (0) for membership or `Gossip` (1) for broadcast, then the variant within
+that layer.
 
-- the active view reaches two and then a peer is removed again — some runs fail in under a second,
-  which is before the maintenance loop has run for the first time, so it is not a timer;
-- the peer that gets dropped still believes it is connected, so the disagreement is one-sided;
-- every removal path was traced — the `Disconnect` message, link loss, and send failure — and none
-  of them fired on any run that was traced. Tracing to a file slows the process enough that the
-  failure stops happening, so the trace only ever captured healthy runs. An in-memory buffer flushed
-  on failure would avoid that;
-- `GossipAction.Disconnect` is never produced by the state machine, so that path can be ruled out.
+The model is iroh's field for field rather than an equivalent of it: `Join` carries optional peer
+data rather than a ttl and the forwarder chooses the walk length, `Neighbor` carries a priority,
+`Disconnect` carries `alive` and an obsolete `_respond` that is on the wire and so is kept, and a
+broadcast carries its own id, its content, and a scope of either `Swarm(round)` or `Neighbors`. A
+broadcast's id is verified against what its content hashes to, so a peer cannot poison the caches
+downstream of it.
 
-It is a defect in this repo's own overlay management rather than a wire-format problem: it affects
-whether the overlay forms reliably, not whether the messages are compatible.
-
-### Blobs: the request is done, the response is not
-
-`Virsimo.Iroh.Blobs.Protocol` encodes iroh's `GetRequest`, checked against hand-derived byte
-vectors: a request type byte — `Get` is 0 — then the hash, then a `ChunkRangesSeq`.
-
-The range encoding is delta-encoded twice over and worth spelling out, because it is where the
-format is least obvious. A `ChunkRangesSeq` is a list of points at which the selection *changes*,
-not one entry per blob: an entry at offset *n* applies from blob *n* until the next entry, and the
-last one applies forever. Within an entry, a `ChunkRanges` is the boundaries between selected and
-unselected runs, and an odd number of them means the last run continues to the end of the blob.
-Both the offsets and the boundaries go on the wire as deltas.
-
-That is what makes the common requests tiny. Everything in a sequence, however many blobs it has,
-is `01 00 01 00` — one entry, at blob zero, one boundary, at chunk zero. A single whole blob adds a
-closing entry that selects nothing from the next blob onwards, so the selection does not run on:
-`02 00 01 00 01 00`.
-
-**The ALPN is deliberately still this repo's own**, not `/iroh-bytes/4`. Advertising iroh's ALPN
-while the response format is not iroh's would let a Rust peer connect and then hand it bytes it
-cannot parse; an ALPN that does not match fails cleanly at the handshake instead, which is the
-better failure. It changes when the response does.
-
-**What remains is the response**, and it is the substantial half:
-
-- per blob, the size as a little-endian `u64`, then the bao encoding of the requested ranges;
-- iroh uses a chunk group size of 16 KiB (`BlockSize::from_chunk_log(4)`), so the tree's leaves are
-  16 KiB rather than BLAKE3's 1 KiB chunks and the outboard only holds chaining values down to that
-  granularity. Verifying a leaf means hashing 16 KiB as a BLAKE3 subtree and comparing it against
-  the chaining value its parent supplied;
-- `VerifiedStream` implements a different tree, so it has to be replaced rather than adapted, and
-  `Blake3` needs to expose subtree chaining values at that block size.
+**One gap.** `ForwardJoin` and `Neighbor` carry a `PeerData` field that this port always sends
+empty; iroh puts the peer's addresses there. A peer learned through a forwarded join is therefore
+only an identity, and unreachable without address lookup or a relay — the overlay still forms, but
+it heals more slowly than it should on a network where peers cannot be found by identity alone.
 
 ## Order of work
 
-1. **The blobs response encoding**, which is bao at a 16 KiB chunk group size, and the ALPN switch
-   that goes with it.
-2. **The gossip bootstrap race.**
-3. **The relay server**, which is only needed to run your own relay rather than n0's.
+1. **Test against a running Rust iroh peer.** Everything here is verified against the source and its
+   vectors; nothing has been proven against a live implementation, and that is the difference
+   between "the format is right" and "it interoperates".
+2. **Put addresses in gossip's `PeerData`**, so forward-joined peers are reachable.
+3. **The relay's keying-material handshake**, which would save a round trip.

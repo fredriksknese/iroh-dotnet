@@ -1,9 +1,10 @@
 using Virsimo.Iroh.Relay;
 
-// A runnable relay. Endpoints that cannot reach each other directly connect here instead, and the
-// relay forwards their (end-to-end encrypted) packets until hole-punching succeeds.
+// A runnable relay speaking iroh's relay protocol, so a Rust iroh endpoint can use it. Endpoints
+// that cannot reach each other directly connect here instead, and the relay forwards their
+// (end-to-end encrypted) packets until hole-punching succeeds.
 //
-//   dotnet run --project tools/Iroh.RelayServer -- --urls http://0.0.0.0:8080
+//   dotnet run --project tools/Virsimo.Iroh.RelayServer -- --urls http://0.0.0.0:8080
 //
 // Configuration, via appsettings or environment variables under the Relay section:
 //   Relay:ClientReceiveBytesPerSecond   sustained per-client rate limit, 0 = unlimited
@@ -27,7 +28,7 @@ app.UseWebSockets();
 app.MapRelay(relay);
 
 app.MapGet("/", () => Results.Text(
-    $"iroh-dotnet relay, protocol version {RelayProtocol.Version}.\n" +
+    $"Virsimo.Iroh relay, speaking {RelayProtocol.SupportedVersionsHeader}.\n" +
     $"clients connected: {relay.ConnectedClients}\n"));
 
 app.MapGet("/metrics", () => Results.Json(new

@@ -49,6 +49,10 @@ public readonly record struct ChunkRange(ulong Start, ulong End)
         return chunkIndex < End && Start < subtreeEnd;
     }
 
+    /// <summary>This range as the boundary set the wire format is written in.</summary>
+    public Protocol.ChunkRanges ToChunkRanges() =>
+        IsAll ? Protocol.ChunkRanges.All : Protocol.ChunkRanges.Chunks(Start, End);
+
     /// <summary>Splits this range into <paramref name="parts"/> roughly equal pieces.</summary>
     /// <remarks>Used by the downloader to spread one blob across several providers.</remarks>
     public IReadOnlyList<ChunkRange> Split(int parts, ulong totalChunks)

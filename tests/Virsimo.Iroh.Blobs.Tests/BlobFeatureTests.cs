@@ -65,6 +65,12 @@ public class RangeRequestTests
         Assert.Equal(
             data.AsSpan(4 * Blake3.ChunkSize, 4 * Blake3.ChunkSize).ToArray(),
             result.Data.AsSpan(4 * Blake3.ChunkSize, 4 * Blake3.ChunkSize).ToArray());
+
+        // And nothing outside it arrived, even though the chunk group holding those four chunks is
+        // sixteen chunks wide: a partial request is answered at chunk granularity, not group
+        // granularity, or a one-kilobyte read would cost sixteen.
+        Assert.All(result.Data[..(4 * Blake3.ChunkSize)], b => Assert.Equal(0, b));
+        Assert.All(result.Data[(8 * Blake3.ChunkSize)..], b => Assert.Equal(0, b));
     }
 
     [Fact]
