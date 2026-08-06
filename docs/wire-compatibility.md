@@ -21,7 +21,7 @@ tracks how far that is true, layer by layer, against **iroh 1.0.3** (`iroh-base`
 | Relay **server** | **Incompatible** |
 | Blobs protocol | **Incompatible** |
 | Gossip wire format | **Compatible** |
-| Gossip networking | **Has a known regression** |
+| Gossip networking | **Has a known race** |
 
 Everything up to and including a connection interoperates, and gossip messages are now iroh's on
 the wire. Blobs does not interoperate yet, and neither does the relay server in this repo.
@@ -121,17 +121,37 @@ The message encoding is iroh's, checked field by field against `iroh-gossip`:
   the wire and so is kept; a broadcast carries its own message id, its content, and a scope that is
   either `Swarm(round)` or `Neighbors`.
 
-Three real bugs turned up while aligning the state machine, and are fixed: a duplicate connection
-closing tore down the peer's membership even though a healthy link remained; two endpoints dialling
-each other at the same time each discarded the connection the other kept, so both lost the peer;
-and a peer whose link ended was dropped from the passive view too, leaving nothing to re-dial.
+Five real bugs turned up while aligning the state machine, and are fixed:
 
-**What is not fixed:** with three nodes bootstrapping off one, the bootstrap node ends up holding
-only one of the two joiners perhaps a third of the time, while the joiner it dropped still believes
-it is connected. `ThreeNodesShareABroadcast` catches it and fails when it happens. This is a
-regression from the state machine changes above and it is the next thing to fix — it is a defect in
-this repo's own networking layer rather than a wire-format problem, so it does not affect whether
-messages are compatible, only whether the overlay forms reliably.
+- a duplicate connection closing tore down the peer's membership even though a healthy link to it
+  remained;
+- two endpoints dialling each other at the same time each discarded the connection the other kept,
+  so both lost the peer; which one to keep is now decided by comparing identities, which both sides
+  can do without an exchange;
+- a peer whose link ended was dropped from the passive view as well as the active one, leaving
+  nothing to re-dial it with;
+- a neighbour request was never answered, so promoting a reserve peer left the two sides disagreeing
+  permanently — the peer took us into its active view and we never took it into ours;
+- several actions aimed at the same peer each started their own dial, producing connections that
+  existed only to be discarded, at exactly the moment the peer was busiest.
+
+**What is still not fixed.** With three nodes bootstrapping off one, the bootstrap node ends up
+holding one of the two joiners rather than both, perhaps a third of the time.
+`ThreeNodesShareABroadcast` fails when it happens rather than being skipped.
+
+What is known about it, for whoever picks it up:
+
+- the active view reaches two and then a peer is removed again — some runs fail in under a second,
+  which is before the maintenance loop has run for the first time, so it is not a timer;
+- the peer that gets dropped still believes it is connected, so the disagreement is one-sided;
+- every removal path was traced — the `Disconnect` message, link loss, and send failure — and none
+  of them fired on any run that was traced. Tracing to a file slows the process enough that the
+  failure stops happening, so the trace only ever captured healthy runs. An in-memory buffer flushed
+  on failure would avoid that;
+- `GossipAction.Disconnect` is never produced by the state machine, so that path can be ruled out.
+
+It is a defect in this repo's own overlay management rather than a wire-format problem: it affects
+whether the overlay forms reliably, not whether the messages are compatible.
 
 ### Blobs
 
@@ -155,6 +175,6 @@ chaining values at that block size.
 
 ## Order of work
 
-1. **The gossip bootstrap race**, because it is a regression.
-2. **Blobs**, which is the protocol most people want across implementations.
+1. **Blobs**, which is the protocol most people want across implementations.
+2. **The gossip bootstrap race.**
 3. **The relay server**, which is only needed to run your own relay rather than n0's.

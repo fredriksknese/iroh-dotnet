@@ -69,6 +69,7 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
     private readonly ConcurrentDictionary<EndpointId, PeerLink> _links = new();
     private readonly ConcurrentDictionary<EndpointId, EndpointAddr> _addresses = new();
     private readonly ConcurrentDictionary<EndpointId, bool> _unreachable = new();
+    private readonly ConcurrentDictionary<EndpointId, Task<PeerLink>> _dialling = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _maintenance;
     private int _disposed;
@@ -240,25 +241,48 @@ public sealed class Gossip : IProtocolHandler, IAsyncDisposable
         }
     }
 
-    private async Task<PeerLink> GetOrCreateLinkAsync(EndpointId peer, CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the link to a peer, dialling it if there is not one yet.
+    /// </summary>
+    /// <remarks>
+    /// One dial per peer at a time, shared by every caller waiting on it. Several actions
+    /// commonly target the same peer at once — a neighbour acceptance and a forwarded join, say —
+    /// and letting each start its own dial produces connections that exist only to be discarded,
+    /// which is churn the peer has to absorb at exactly the moment it is busiest.
+    /// </remarks>
+    private Task<PeerLink> GetOrCreateLinkAsync(EndpointId peer, CancellationToken cancellationToken)
     {
         if (_links.TryGetValue(peer, out var existing))
         {
-            return existing;
+            return Task.FromResult(existing);
         }
 
-        var address = _addresses.TryGetValue(peer, out var known) ? known : new EndpointAddr(peer);
-        var connection = await _endpoint.ConnectAsync(address, Alpn, cancellationToken).ConfigureAwait(false);
-        var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken).ConfigureAwait(false);
+        // The entry is removed by the dial itself, so a failed dial does not become a cached
+        // failure that every later send waits on.
+        return _dialling.GetOrAdd(peer, key => DialAsync(key, cancellationToken));
+    }
 
-        var link = new PeerLink(peer, connection, stream, ownsConnection: true);
+    private async Task<PeerLink> DialAsync(EndpointId peer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var address = _addresses.TryGetValue(peer, out var known) ? known : new EndpointAddr(peer);
+            var connection = await _endpoint.ConnectAsync(address, Alpn, cancellationToken).ConfigureAwait(false);
+            var stream = await connection.OpenBidirectionalStreamAsync(cancellationToken).ConfigureAwait(false);
 
-        // Keep reading from a link we dialled, so messages coming back arrive too. Whether this
-        // link or one the peer dialled ends up registered is settled inside.
-        RunLinkAsync(link, _shutdown.Token).Forget(_logger);
+            var link = new PeerLink(peer, connection, stream, ownsConnection: true);
 
-        // Send over whichever link won, so a message is never written to one about to be closed.
-        return _links.TryGetValue(peer, out var winner) ? winner : link;
+            // Keep reading from a link we dialled, so messages coming back arrive too. Whether this
+            // link or one the peer dialled ends up registered is settled inside.
+            RunLinkAsync(link, _shutdown.Token).Forget(_logger);
+
+            // Send over whichever link won, so a message is never written to one about to be closed.
+            return _links.TryGetValue(peer, out var winner) ? winner : link;
+        }
+        finally
+        {
+            _dialling.TryRemove(peer, out _);
+        }
     }
 
     private async Task RunLinkAsync(PeerLink link, CancellationToken cancellationToken)

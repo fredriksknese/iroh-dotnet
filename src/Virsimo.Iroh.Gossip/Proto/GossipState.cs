@@ -169,7 +169,18 @@ public sealed class GossipState
                 break;
 
             case GossipMessage.NeighborMessage:
-                AddActive(from, actions);
+                // Answered with one of our own, so that whoever asked learns it was accepted.
+                // Promoting a reserve peer sends a bare request, and without a reply the two sides
+                // disagree forever: the peer takes us into its active view and we never take it
+                // into ours. Only new peers are answered, or two nodes trade acceptances endlessly.
+                if (!_activeView.Contains(from))
+                {
+                    AddActive(from, actions);
+                    actions.Add(new GossipAction.Send(
+                        from,
+                        GossipMessage.Neighbor(_activeView.Count <= 1 ? Priority.High : Priority.Low)));
+                }
+
                 break;
 
             case GossipMessage.DisconnectMessage disconnect:
