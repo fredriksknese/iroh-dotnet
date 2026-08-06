@@ -156,10 +156,34 @@ empty; iroh puts the peer's addresses there. A peer learned through a forwarded 
 only an identity, and unreachable without address lookup or a relay — the overlay still forms, but
 it heals more slowly than it should on a network where peers cannot be found by identity alone.
 
+## Testing against a real Rust peer
+
+Nothing here has met a running Rust implementation, which is the gap between "the format is right"
+and "it interoperates". Three of n0's own tools are built on iroh 1.0 and can be pointed straight at
+this one. Install with `cargo install <name>`.
+
+| Tool | Version | Built on | What it exercises |
+| --- | --- | --- | --- |
+| [`sendme`](https://crates.io/crates/sendme) | 0.36.0 | iroh 1.0, iroh-blobs 0.103 | blob tickets, `/iroh-bytes/4`, bao |
+| [`dumbpipe`](https://crates.io/crates/dumbpipe) | 0.39.0 | iroh 1.0, iroh-tickets 1.0 | transport, endpoint tickets |
+| [`iroh-doctor`](https://crates.io/crates/iroh-doctor) | 0.101.0 | iroh 1.0, iroh-relay 1.0 | connections, relays |
+
+`sendme` is the most valuable of the three, because it pins the exact `iroh-blobs` version this was
+written against. `sendme send <file>` prints a blob ticket; parsing it here and fetching the blob
+tests the ticket encoding, the request encoding and the bao response in one go, and the reverse
+direction tests the provider.
+
+`dumbpipe` is the cheapest first check: it uses its own ALPN, `DUMBPIPEV0`, so it says nothing about
+the protocols on top, but `dumbpipe listen` prints an endpoint ticket and connecting to it proves
+the transport, the handshake and the ticket format against a real peer. Point this side at the same
+ALPN.
+
+For the relay server, run it and point a Rust endpoint at it with a custom relay map — that is the
+only way to test the parts of the handshake no unit test reaches, notably the sub-protocol
+negotiation and whether real clients accept the challenge flow.
+
 ## Order of work
 
-1. **Test against a running Rust iroh peer.** Everything here is verified against the source and its
-   vectors; nothing has been proven against a live implementation, and that is the difference
-   between "the format is right" and "it interoperates".
+1. **Test against a running Rust iroh peer**, using the tools above.
 2. **Put addresses in gossip's `PeerData`**, so forward-joined peers are reachable.
 3. **The relay's keying-material handshake**, which would save a round trip.

@@ -1,8 +1,8 @@
 # Virsimo.Iroh
 
-> **Not ready for use.** This is work in progress and very much still moving. It has never been
-> run against a real Rust iroh peer, the package has not been published, and APIs will change
-> without notice. Read it, take ideas from it, but do not build on it yet.
+> **Not production ready.** Work in progress and still moving: it has not yet been run against a
+> real Rust iroh peer, there is no package on NuGet, and APIs will change. Fine to experiment with,
+> too early to depend on.
 
 Networking by public key, for .NET. Dial a peer by its public key, get a direct QUIC connection when
 the network allows it, and fall back to a relay when it does not. Built on
@@ -20,7 +20,7 @@ treat the formats as verified and end-to-end interop as untested.
 ## Quickstart
 
 Build from source for now — `dotnet build Virsimo.Iroh.slnx`, which needs a Rust toolchain because
-it builds the native transport too. Nothing is on NuGet.
+it builds the native transport too. Nothing is on NuGet yet.
 
 Accepting side:
 
